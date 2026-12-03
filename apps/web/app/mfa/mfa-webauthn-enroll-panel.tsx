@@ -8,7 +8,7 @@ import type { FormEvent } from 'react';
 import { AlertTriangle, Fingerprint, ShieldCheck } from 'lucide-react';
 import { Input } from '@/components/ui/input';
 import { InteractiveHoverButton } from '@/components/ui/interactive-hover-button';
-import { useLocalhostSwitchUrl } from './webauthn-binary';
+import { useLocalhostLoginUrl } from './webauthn-binary';
 
 export interface MfaWebAuthnEnrollPanelProps {
   deviceLabel: string;
@@ -23,7 +23,7 @@ export function MfaWebAuthnEnrollPanel({
   onChangeLabel,
   onSubmit,
 }: MfaWebAuthnEnrollPanelProps) {
-  const localhostUrl = useLocalhostSwitchUrl();
+  const localhostLoginUrl = useLocalhostLoginUrl();
 
   return (
     <form onSubmit={onSubmit} className="space-y-4">
@@ -45,7 +45,7 @@ export function MfaWebAuthnEnrollPanel({
         </p>
       </div>
 
-      {localhostUrl && (
+      {localhostLoginUrl && (
         <output className="block rounded-[16px] border border-[#E07912]/35 bg-[#E07912]/10 p-3 text-xs text-[#222222] space-y-1.5">
           <div className="flex items-center gap-1.5 font-semibold text-[#222222]">
             <AlertTriangle
@@ -57,11 +57,15 @@ export function MfaWebAuthnEnrollPanel({
             <span>Cần mở bằng tên miền localhost để dùng Passkey</span>
           </div>
           <p className="text-[#717171] leading-relaxed">
-            Trình duyệt chặn WebAuthn trên IP thô <code>127.0.0.1</code>. Hãy chuyển sang{' '}
-            <a href={localhostUrl} className="font-semibold text-[#E31C5F] underline break-all">
-              {localhostUrl}
+            Trình duyệt chặn WebAuthn trên IP thô <code>127.0.0.1</code> và cookie phiên không tự
+            chia sẻ giữa <code>127.0.0.1</code> với <code>localhost</code>. Vui lòng mở{' '}
+            <a
+              href={localhostLoginUrl}
+              className="font-semibold text-[#E31C5F] underline break-all"
+            >
+              {localhostLoginUrl}
             </a>{' '}
-            rồi bấm đăng ký.
+            và đăng nhập lại trước khi đăng ký Passkey (hoặc chọn tab Mã ứng dụng 6 số).
           </p>
         </output>
       )}

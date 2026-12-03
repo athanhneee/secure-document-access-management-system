@@ -27,15 +27,24 @@ function base64UrlToUint8Array(base64Url: string): Uint8Array {
 }
 
 /**
- * Thuật toán: Kiểm Tra Origin Đang Truy Cập Bằng IP Loopback (`getLocalhostSwitchUrl`)
- * Mục đích: Chuẩn W3C WebAuthn yêu cầu Relying Party ID là tên miền hợp lệ (như `localhost`), không chấp nhận IP thô `127.0.0.1`. Hàm trả về URL `localhost` tương đương nếu người dùng đang mở bằng `127.0.0.1`.
+ * Thuật toán: Kiểm Tra Origin Đang Truy Cập Bằng IP Loopback (`getLocalhostSwitchUrl`, BUG-11)
+ * Mục đích: Chuẩn W3C WebAuthn yêu cầu Relying Party ID là tên miền hợp lệ (như `localhost`), không chấp nhận IP thô `127.0.0.1`
+ * ở cả chế độ `next dev` lẫn `next start`. Hàm trả về URL `localhost` tương đương nếu người dùng đang mở bằng `127.0.0.1`.
  */
 export function getLocalhostSwitchUrl(): string | null {
-  if (process.env.NODE_ENV !== 'development') return null;
   if (typeof window === 'undefined') return null;
   if (window.location.hostname !== '127.0.0.1') return null;
   const nextUrl = new URL(window.location.href);
   nextUrl.hostname = 'localhost';
+  return nextUrl.toString();
+}
+
+export function getLocalhostLoginUrl(): string | null {
+  if (typeof window === 'undefined') return null;
+  if (window.location.hostname !== '127.0.0.1') return null;
+  const nextUrl = new URL(window.location.origin);
+  nextUrl.hostname = 'localhost';
+  nextUrl.pathname = '/login';
   return nextUrl.toString();
 }
 
@@ -48,6 +57,10 @@ const getServerNullSnapshot = (): string | null => null;
  */
 export function useLocalhostSwitchUrl(): string | null {
   return useSyncExternalStore(subscribeNoop, getLocalhostSwitchUrl, getServerNullSnapshot);
+}
+
+export function useLocalhostLoginUrl(): string | null {
+  return useSyncExternalStore(subscribeNoop, getLocalhostLoginUrl, getServerNullSnapshot);
 }
 
 /**
@@ -141,9 +154,9 @@ export async function executeWebAuthnAssertion(): Promise<AuthUser | null> {
 
 export function formatWebAuthnError(err: unknown): string {
   if (err instanceof Error && err.name === 'SecurityError') {
-    const localhostUrl = getLocalhostSwitchUrl();
-    return localhostUrl
-      ? `Trình duyệt chặn khóa bảo mật trên địa chỉ 127.0.0.1. Vui lòng truy cập qua ${localhostUrl} để đăng ký và xác thực.`
+    const localhostLoginUrl = getLocalhostLoginUrl();
+    return localhostLoginUrl
+      ? `Trình duyệt chặn khóa bảo mật trên địa chỉ 127.0.0.1. Vui lòng mở ${localhostLoginUrl} và đăng nhập lại bằng tên miền localhost để dùng Passkey (cookie phiên gắn riêng theo từng tên miền).`
       : 'Tên miền hiện tại chưa được cấu hình cho khóa bảo mật. Vui lòng liên hệ quản trị viên.';
   }
   if (err instanceof Error && err.name === 'InvalidStateError') {

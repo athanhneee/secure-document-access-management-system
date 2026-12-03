@@ -5,6 +5,7 @@
 import { randomUUID } from 'node:crypto';
 import type { getDatabaseClient, Prisma } from '@sda/database';
 import { isPrivilegedSeparationRoleOrCapability } from '../rbac/permission-matrix.js';
+import { buildRbacProfileScopeSummary } from '../rbac/rbac-scope-projection.helper.js';
 import { normalizeValidInetAddress, revokeTokenFamily } from './auth-session.repository.js';
 import type { AuthUser } from './auth.types.js';
 
@@ -93,6 +94,7 @@ export function mapRecordToAuthUser(user: {
     } | null;
   }>;
   user_roles_user_roles_user_idTousers: Array<{
+    scope_department_id?: bigint | null;
     roles: {
       code: string;
       role_permissions?: Array<{
@@ -118,18 +120,19 @@ export function mapRecordToAuthUser(user: {
   const roleCodes = [
     ...new Set(user.user_roles_user_roles_user_idTousers.map((a) => a.roles.code)),
   ];
-  const permissionCodes = [
-    ...new Set(
-      user.user_roles_user_roles_user_idTousers.flatMap((assignment) =>
-        (assignment.roles.role_permissions ?? [])
-          .map((rp) => rp.permissions)
-          .filter((p): p is { code: string; resource_type: string; action: string } =>
-            Boolean(p?.resource_type && p?.action),
-          )
-          .map((p) => `${p.resource_type}:${p.action}`),
-      ),
-    ),
-  ].sort();
+  const scopedGrants = user.user_roles_user_roles_user_idTousers.flatMap((assignment) =>
+    (assignment.roles.role_permissions ?? [])
+      .map((rp) => rp.permissions)
+      .filter((p): p is { code: string; resource_type: string; action: string } =>
+        Boolean(p?.resource_type && p?.action),
+      )
+      .map((p) => ({
+        resource: p.resource_type,
+        action: p.action,
+        scopeDepartmentId: assignment.scope_department_id ?? null,
+      })),
+  );
+  const scopeSummary = buildRbacProfileScopeSummary(scopedGrants);
   const clearanceOpt =
     user.user_attribute_assignments_user_attribute_assignments_user_idTousers?.[0]
       ?.attribute_options;
@@ -161,7 +164,7 @@ export function mapRecordToAuthUser(user: {
       status: user.status,
       version: user.version ?? 0,
       roles: [...roleCodes].sort(),
-      permissions: permissionCodes,
+      ...scopeSummary,
     },
     mfaMethod: method
       ? {

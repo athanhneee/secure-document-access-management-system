@@ -32,6 +32,7 @@ import { WebAuthnService } from './webauthn.service.js';
     DefaultDenyGuard,
     AuthService,
     AuthRepository,
+    LoginRateLimitService,
     TokenService,
     CsrfService,
     PasswordService,

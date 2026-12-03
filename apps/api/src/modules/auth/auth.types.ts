@@ -17,6 +17,11 @@ export interface AuthUserProfile {
   version: number;
   roles: string[];
   permissions: string[];
+  globalPermissions: string[];
+  hasGlobalUserManage: boolean;
+  userManageDepartmentIds: string[];
+  hasGlobalDocumentUpload: boolean;
+  documentUploadDepartmentIds: string[];
 }
 
 export interface AuthUser {

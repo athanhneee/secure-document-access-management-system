@@ -1,12 +1,13 @@
 /**
  * @module RunWebScript
- * Thuật toán: Khởi chạy `@sda/web` (`dev` hoặc `start` standalone) có đồng bộ `WEB_PORT` và `INTERNAL_API_ORIGIN` từ `.env` gốc
- * (ưu tiên biến môi trường tiến trình gọi `process.env` trước `.env`), ngăn chặn va chạm cổng `:3000` khi chạy song song dự án khác.
+ * Thuật toán: Khởi chạy `@sda/web` (`dev` hoặc `start` standalone) có đồng bộ `WEB_PORT`, `NEXT_DIST_DIR` và `INTERNAL_API_ORIGIN` từ `.env` gốc
+ * (dùng `util.parseEnv` chuẩn Node 24 để không hỏng giá trị nhiều dòng như `DATABASE_CA_CERT` và ưu tiên `WEB_PORT` thay vì `PORT` của API).
  */
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseEnv } from 'node:util';
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const webDir = path.resolve(scriptDir, '..');
@@ -15,20 +16,12 @@ const mode = process.argv[2] === 'start' ? 'start' : 'dev';
 
 function loadDotenvFallback(filePath) {
   if (!fs.existsSync(filePath)) return {};
-  const map = {};
-  for (const rawLine of fs.readFileSync(filePath, 'utf8').split(/\r?\n/u)) {
-    const trimmed = rawLine.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-    const eqIdx = rawLine.indexOf('=');
-    if (eqIdx < 1) continue;
-    const key = rawLine.slice(0, eqIdx).trim();
-    let val = rawLine.slice(eqIdx + 1).trim();
-    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
-      val = val.slice(1, -1);
-    }
-    if (key) map[key] = val;
+  try {
+    const content = fs.readFileSync(filePath, 'utf8');
+    return parseEnv(content);
+  } catch {
+    return {};
   }
-  return map;
 }
 
 const mergedEnv = {
@@ -37,14 +30,21 @@ const mergedEnv = {
   ...process.env,
 };
 
-const resolvedPort = String(process.env['PORT'] || mergedEnv['WEB_PORT'] || '3000').trim();
+// BUG-11: Ưu tiên WEB_PORT trước thay vì PORT (vốn là cổng API 3001/3201) để tránh va chạm EADDRINUSE.
+const resolvedPort = String(process.env['WEB_PORT'] || mergedEnv['WEB_PORT'] || '3000').trim();
 const resolvedHost = String(mergedEnv['HOSTNAME'] || '127.0.0.1').trim();
+const resolvedDistDir = String(mergedEnv['NEXT_DIST_DIR'] || '.next').trim() || '.next';
 mergedEnv['PORT'] = resolvedPort;
 mergedEnv['HOSTNAME'] = resolvedHost;
+mergedEnv['NEXT_DIST_DIR'] = resolvedDistDir;
+
+console.log(
+  `[@sda/web] Starting Next.js (${mode}) — khuyến nghị truy cập: http://localhost:${resolvedPort} (bind ${resolvedHost}:${resolvedPort})`,
+);
 
 const childArgs =
   mode === 'start'
-    ? [path.join(webDir, '.next', 'standalone', 'apps', 'web', 'server.js')]
+    ? [path.join(webDir, resolvedDistDir, 'standalone', 'apps', 'web', 'server.js')]
     : [
         path.join(webDir, 'node_modules', 'next', 'dist', 'bin', 'next'),
         'dev',

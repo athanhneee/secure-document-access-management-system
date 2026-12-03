@@ -153,15 +153,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const router = useRouter();
   const pathname = usePathname();
 
-  const hydrateUser = useCallback((nextUser: AuthUser | null) => {
-    setUser(nextUser);
-    setMfaPending(false);
-    if (!nextUser) {
-      setRoleOverride(null);
-    }
-    setIsLoading(false);
-  }, []);
-
   const refreshUser = useCallback(async (): Promise<AuthUser | null> => {
     try {
       const data = await apiClient<AuthUser>('/users/me');
@@ -180,6 +171,27 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setIsLoading(false);
     }
   }, []);
+
+  const hydrateUser = useCallback(
+    (nextUser: AuthUser | null) => {
+      setUser(nextUser);
+      setMfaPending(false);
+      if (!nextUser) {
+        setRoleOverride(null);
+      }
+      setIsLoading(false);
+      // BUG-08: Phòng vệ nếu phản hồi login/MFA thiếu các trường phân phạm vi RBAC (`globalPermissions`...), tự đồng bộ nền `GET /users/me` không cần F5.
+      if (
+        nextUser &&
+        (!Array.isArray(nextUser.globalPermissions) ||
+          typeof nextUser.hasGlobalUserManage !== 'boolean' ||
+          typeof nextUser.hasGlobalDocumentUpload !== 'boolean')
+      ) {
+        void refreshUser();
+      }
+    },
+    [refreshUser],
+  );
 
   const forceExpireSession = useCallback(
     (reason: 'locked' | 'disabled' | 'session_revoked' | 'mfa_required') => {

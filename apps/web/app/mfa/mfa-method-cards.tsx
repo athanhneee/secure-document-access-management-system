@@ -6,7 +6,7 @@
  */
 import type { FormEvent } from 'react';
 import Link from 'next/link';
-import { Key, ArrowLeft, AlertCircle, Fingerprint, ShieldPlus } from 'lucide-react';
+import { Key, ArrowLeft, AlertCircle, AlertTriangle, Fingerprint, ShieldPlus } from 'lucide-react';
 import { InteractiveHoverButton } from '@/components/ui/interactive-hover-button';
 import { Input } from '@/components/ui/input';
 import {
@@ -18,6 +18,7 @@ import {
   CardFooter,
 } from '@/components/ui/card';
 import { Alert, AlertDescription } from '@/components/ui/alert';
+import { useLocalhostLoginUrl } from './webauthn-binary';
 
 interface MfaMethodCardsProps {
   isRecoveryMode: boolean;
@@ -56,6 +57,8 @@ export function MfaMethodCards({
   onWebAuthnVerify,
   onSubmitVerify,
 }: MfaMethodCardsProps) {
+  const localhostLoginUrl = useLocalhostLoginUrl();
+
   return (
     <Card className="rounded-[28px] border border-[#ebebeb] bg-[#ffffff] shadow-[0_12px_40px_rgba(0,0,0,0.06)] animate-fade-in-up delay-100">
       <CardHeader className="space-y-1 pb-4">
@@ -97,6 +100,30 @@ export function MfaMethodCards({
 
         {!isRecoveryMode && (
           <div className="space-y-3">
+            {localhostLoginUrl && (
+              <output className="block rounded-[16px] border border-[#E07912]/35 bg-[#E07912]/10 p-3 text-xs text-[#222222] space-y-1.5">
+                <div className="flex items-center gap-1.5 font-semibold text-[#222222]">
+                  <AlertTriangle
+                    size={16}
+                    strokeWidth={1.75}
+                    className="text-[#E07912] shrink-0"
+                    aria-hidden="true"
+                  />
+                  <span>Đang mở trên 127.0.0.1 (Passkey cần tên miền localhost)</span>
+                </div>
+                <p className="text-[#717171] leading-relaxed">
+                  Để dùng Passkey, hãy mở{' '}
+                  <a
+                    href={localhostLoginUrl}
+                    className="font-semibold text-[#E31C5F] underline break-all"
+                  >
+                    {localhostLoginUrl}
+                  </a>{' '}
+                  và đăng nhập lại (cookie phiên không chia sẻ giữa 2 tên miền), hoặc nhập mã ứng
+                  dụng 6 số bên dưới.
+                </p>
+              </output>
+            )}
             <InteractiveHoverButton
               type="button"
               variant="secondary"

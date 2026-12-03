@@ -33,14 +33,15 @@ export async function createApplication(): Promise<NestFastifyApplication> {
       logger: false,
       trustProxy: resolveTrustProxyConfig(bootstrapEnv.TRUST_PROXY),
       bodyLimit: 1_048_576, // 1MB payload limit
-      // CONFLICT-RESOLVED: Đồng bộ requestTimeout = 60_000ms khớp với proxyTimeout của Next.js để tránh cắt ngang chuyển đổi Office/PDF lớn (V-42).
+      // CONFLICT-RESOLVED: Đồng bộ requestTimeout và connectionTimeout = 60_000ms khớp với proxyTimeout của Next.js để tránh cắt ngang luồng R2/PDF/Office ở mốc 15s (V-42), đồng thời giữ headersTimeout = 15_000ms phòng thủ Slowloris.
       requestTimeout: 60_000,
-      connectionTimeout: 15_000, // Slowloris defense
+      connectionTimeout: 60_000,
       keepAliveTimeout: 10_000,
     }),
     { logger: false, abortOnError: false },
   );
   const fastify = application.getHttpAdapter().getInstance();
+  fastify.server.headersTimeout = 15_000;
   await fastify.register(cookie as unknown as Parameters<typeof fastify.register>[0]);
   const config = application.get(AppConfigService);
   await fastify.register(multipart as unknown as Parameters<typeof fastify.register>[0], {

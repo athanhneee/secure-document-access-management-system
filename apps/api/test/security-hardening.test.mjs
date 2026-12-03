@@ -233,3 +233,12 @@ test('IDOR & SoD Protection — real DocumentPepService blocks SYSTEM_ADMIN and 
   assert.equal(deniedAuditEvents.length, 2);
   assert.ok(deniedAuditEvents.every((e) => e.outcome === 'DENIED'));
 });
+
+test('HTTP Server Timeouts — aligns connectionTimeout & requestTimeout to 60s while preserving 15s Slowloris headersTimeout', () => {
+  const httpServer = application.getHttpAdapter().getInstance().server;
+  assert.equal(httpServer.requestTimeout, 60_000);
+  assert.equal(httpServer.timeout, 60_000);
+  assert.equal(httpServer.headersTimeout, 15_000);
+  assert.equal(httpServer.keepAliveTimeout, 10_000);
+  assert.ok(httpServer.headersTimeout > httpServer.keepAliveTimeout);
+});

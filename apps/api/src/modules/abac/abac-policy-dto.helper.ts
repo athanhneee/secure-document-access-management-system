@@ -7,48 +7,71 @@ import type { Prisma } from '@sda/database';
 import { z } from 'zod';
 import { ATTRIBUTE_CODE_TO_KEY, CONTEXT_ATTRIBUTES } from './attribute-registry.js';
 
-export const UpsertAbacPolicySchema = z.object({
-  code: z.string().trim().min(2).max(80),
-  name: z.string().trim().min(2).max(180),
-  description: z.string().max(2000).nullable().optional(),
-  effect: z.enum(['PERMIT', 'DENY']),
-  priority: z.coerce.number().int().min(1).max(100_000).default(100),
-  targetResource: z.literal('DOCUMENT').default('DOCUMENT'),
-  targetAction: z
-    .enum(['ALL', 'DISCOVER', 'VIEW', 'DOWNLOAD', 'SHARE', 'MANAGE'])
-    .nullable()
-    .optional(),
-  obligations: z
-    .array(
-      z.union([
-        z
-          .string()
-          .trim()
-          .min(1)
-          .transform((type) => ({ type })),
-        z.record(z.string(), z.unknown()),
-      ]),
-    )
-    .optional()
-    .default([]),
-  isActive: z.boolean().optional(),
-  groups: z
-    .array(
-      z.object({
-        id: z.coerce.number().int().min(1).optional(),
-        conditions: z.array(
-          z.object({
-            id: z.string().optional(),
-            attribute: z.string().trim().min(1).max(100),
-            operator: z.string().trim().min(1).max(30),
-            expected: z.unknown(),
-          }),
-        ),
-      }),
-    )
-    .optional()
-    .default([]),
-});
+const IsoDateTimeStringSchema = z
+  .string()
+  .trim()
+  .refine((val) => val.length > 0 && Number.isFinite(Date.parse(val)), {
+    message: 'Invalid ISO-8601 datetime string.',
+  });
+
+export const UpsertAbacPolicySchema = z
+  .object({
+    code: z.string().trim().min(2).max(80),
+    name: z.string().trim().min(2).max(180),
+    description: z.string().max(2000).nullable().optional(),
+    effect: z.enum(['PERMIT', 'DENY']),
+    priority: z.coerce.number().int().min(1).max(100_000).default(100),
+    targetResource: z.literal('DOCUMENT').default('DOCUMENT'),
+    targetAction: z
+      .enum(['ALL', 'DISCOVER', 'VIEW', 'DOWNLOAD', 'SHARE', 'MANAGE'])
+      .nullable()
+      .optional(),
+    obligations: z
+      .array(
+        z.union([
+          z
+            .string()
+            .trim()
+            .min(1)
+            .transform((type) => ({ type })),
+          z.record(z.string(), z.unknown()),
+        ]),
+      )
+      .optional()
+      .default([]),
+    isActive: z.boolean().optional(),
+    validFrom: IsoDateTimeStringSchema.nullable().optional(),
+    validTo: IsoDateTimeStringSchema.nullable().optional(),
+    groups: z
+      .array(
+        z.object({
+          id: z.coerce.number().int().min(1).optional(),
+          conditions: z.array(
+            z.object({
+              id: z.string().optional(),
+              attribute: z.string().trim().min(1).max(100),
+              operator: z.string().trim().min(1).max(30),
+              expected: z.unknown(),
+            }),
+          ),
+        }),
+      )
+      .optional()
+      .default([]),
+  })
+  .superRefine((data, ctx) => {
+    if (data.validFrom && data.validTo) {
+      const fromMs = Date.parse(data.validFrom);
+      const toMs = Date.parse(data.validTo);
+      if (Number.isFinite(fromMs) && Number.isFinite(toMs) && toMs <= fromMs) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['validTo'],
+          message: 'validTo must be later than validFrom.',
+        });
+      }
+    }
+  });
 
 export type UpsertAbacPolicyInput = z.infer<typeof UpsertAbacPolicySchema>;
 
@@ -151,7 +174,13 @@ export function serializeAbacPolicyRow(policy: RawPolicyForSerialize): Record<st
     is_active: policy.is_active,
     isActive: policy.is_active,
     valid_from: policy.valid_from,
+    validFrom:
+      policy.valid_from instanceof Date
+        ? policy.valid_from.toISOString()
+        : String(policy.valid_from),
     valid_to: policy.valid_to,
+    validTo:
+      policy.valid_to instanceof Date ? policy.valid_to.toISOString() : (policy.valid_to ?? null),
     version: policy.version.toString(),
     policy_rule_conditions: serializedConditions,
     groups: [...grouped.entries()]

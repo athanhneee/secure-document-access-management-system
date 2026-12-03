@@ -103,7 +103,10 @@ export function PolicySimulatorDialog({
     mfa: true,
     riskScore: 20,
   });
-  const [result, setResult] = useState<SimulationResult | null>(null);
+  const [resultState, setResultState] = useState<{
+    scopeKey: string;
+    value: SimulationResult;
+  } | null>(null);
 
   const effectiveTarget = useMemo(() => {
     if (selectedTarget === TARGET_DRAFT_RULE && activeRule) return TARGET_DRAFT_RULE;
@@ -140,49 +143,66 @@ export function PolicySimulatorDialog({
     return individualDbRules.find((r) => (r.id ?? r.code) === effectiveTarget);
   }, [effectiveTarget, activeRule, individualDbRules]);
 
+  // BUG-13: Khóa theo quy tắc hiện hành và trạng thái mở dialog để kết quả mô phỏng cũ tự xóa sạch khi đóng hoặc đổi chính sách.
+  const currentResultScopeKey = open
+    ? `${effectiveTarget}:${selectedSingleRule?.id ?? ''}:${selectedSingleRule?.code ?? ''}:${activeRule?.id ?? ''}:${activeRule?.code ?? ''}:${activeDbRules.length}`
+    : '__closed__';
+  const result =
+    resultState && resultState.scopeKey === currentResultScopeKey ? resultState.value : null;
+
+  const handleDialogOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen) {
+      setResultState(null);
+    }
+    onOpenChange(nextOpen);
+  };
+
   const applyPreset = (presetName: SimulationPresetName) => {
     const preset = buildSimulationPreset(presetName, departments, businessCategories);
     setSubject(preset.subject);
     setResource(preset.resource);
     setEnvironment(preset.environment);
-    setResult(null);
+    setResultState(null);
   };
 
   const runEvaluation = () => {
     if (effectiveTarget === TARGET_ALL_ACTIVE) {
-      setResult(
-        evaluatePolicySetSimulation(
+      setResultState({
+        scopeKey: currentResultScopeKey,
+        value: evaluatePolicySetSimulation(
           activeDbRules,
           action,
           effectiveSubject,
           effectiveResource,
           environment,
         ),
-      );
+      });
       return;
     }
     const targetRule = selectedSingleRule ?? activeRule;
     if (!targetRule) {
-      setResult(
-        evaluatePolicySetSimulation(
+      setResultState({
+        scopeKey: currentResultScopeKey,
+        value: evaluatePolicySetSimulation(
           activeDbRules,
           action,
           effectiveSubject,
           effectiveResource,
           environment,
         ),
-      );
+      });
       return;
     }
-    setResult(
-      evaluatePolicySimulation(
+    setResultState({
+      scopeKey: currentResultScopeKey,
+      value: evaluatePolicySimulation(
         targetRule,
         action,
         effectiveSubject,
         effectiveResource,
         environment,
       ),
-    );
+    });
   };
 
   const descriptionTargetLabel =
@@ -191,7 +211,7 @@ export function PolicySimulatorDialog({
       : `quy tắc ${selectedSingleRule?.code ?? activeRule?.code ?? ''}`;
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={handleDialogOpenChange}>
       <DialogContent className="max-w-4xl max-h-[90vh] overflow-y-auto bg-[#ffffff] border-[#ebebeb] p-6 text-[#222222]">
         <DialogHeader>
           <div className="flex flex-wrap items-center justify-between gap-2 pr-6">
@@ -277,7 +297,7 @@ export function PolicySimulatorDialog({
                   value={effectiveTarget}
                   onChange={(e) => {
                     setSelectedTarget(e.target.value);
-                    setResult(null);
+                    setResultState(null);
                   }}
                   className="w-full sm:flex-1 min-h-11 sm:h-9 text-xs rounded-full border border-[#dddddd] px-3 bg-[#ffffff] text-[#222222] focus:outline-none focus:border-[#222222] focus-visible:ring-2 focus-visible:ring-[#222222]/15"
                 >
@@ -368,7 +388,7 @@ export function PolicySimulatorDialog({
           <Button
             type="button"
             variant="outline"
-            onClick={() => onOpenChange(false)}
+            onClick={() => handleDialogOpenChange(false)}
             className="rounded-full text-xs min-h-11 sm:h-9 border-[#dddddd]"
           >
             Đóng

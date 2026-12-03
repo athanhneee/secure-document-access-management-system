@@ -105,16 +105,26 @@ export function normalizeAttributeDefinitionRow(
   };
 }
 
+// BUG-13: Đồng bộ đầy đủ 15 mã thuộc tính từ `ATTRIBUTE_CODE_TO_KEY` backend (kèm bí danh kế thừa `DEPARTMENT`, `CATEGORY`, `CLASSIFICATION_LEVEL`).
 const DEFINITION_CODE_TO_CONTEXT_KEY: Record<string, string> = {
   CLEARANCE_LEVEL: 'subject.clearanceRank',
   DEPARTMENT: 'subject.departmentId',
   SUBJECT_DEPARTMENT: 'subject.departmentId',
   EMPLOYMENT_STATUS: 'subject.employmentStatus',
   PROJECT: 'subject.projects',
+  CLASSIFICATION_RANK: 'resource.classificationRank',
   CLASSIFICATION_LEVEL: 'resource.classificationRank',
+  RESOURCE_OWNER: 'resource.ownerId',
   RESOURCE_DEPARTMENT: 'resource.departmentId',
   CATEGORY: 'resource.category',
   RESOURCE_CATEGORY: 'resource.category',
+  RESOURCE_STATUS: 'resource.status',
+  CURRENT_TIME: 'environment.currentTime',
+  SOURCE_IP: 'environment.ip',
+  TRUSTED_NETWORK: 'environment.trustedNetwork',
+  DEVICE_TRUST: 'environment.deviceTrust',
+  MFA: 'environment.mfa',
+  RISK_SCORE: 'environment.riskScore',
 };
 
 function mapStoredConditionsToGroups(conditions: PolicyRuleConditionDto[]): VisualConditionGroup[] {

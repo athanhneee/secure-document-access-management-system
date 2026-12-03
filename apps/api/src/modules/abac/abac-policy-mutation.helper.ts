@@ -63,6 +63,14 @@ export async function executeUpsertAbacPolicy(params: {
       let targetId: bigint;
 
       if (ruleId === undefined) {
+        const now = new Date();
+        const validFromDate = input.validFrom ? new Date(input.validFrom) : now;
+        const validToDate =
+          input.validTo !== undefined && input.validTo !== null ? new Date(input.validTo) : null;
+        if (validToDate !== null && validToDate.getTime() <= validFromDate.getTime()) {
+          throw new BadRequestException('validTo must be later than validFrom.');
+        }
+
         const created = await tx.policyRule.create({
           data: {
             code: input.code,
@@ -75,6 +83,8 @@ export async function executeUpsertAbacPolicy(params: {
             combining_algorithm: 'DENY_OVERRIDES',
             obligations: input.obligations as Prisma.InputJsonValue,
             is_active: input.isActive ?? true,
+            valid_from: validFromDate,
+            valid_to: validToDate,
             created_by: principal.userId,
             ...(conditionRows.length > 0
               ? { policy_rule_conditions: { createMany: { data: conditionRows } } }
@@ -86,9 +96,22 @@ export async function executeUpsertAbacPolicy(params: {
       } else {
         const before = await tx.policyRule.findUnique({
           where: { id: ruleId },
-          select: { id: true, is_active: true, version: true },
+          select: { id: true, is_active: true, version: true, valid_from: true, valid_to: true },
         });
         if (!before) throw new NotFoundException('Policy rule was not found.');
+
+        const nextValidFrom = input.validFrom
+          ? new Date(input.validFrom)
+          : (before.valid_from ?? new Date());
+        const nextValidTo =
+          input.validTo === undefined
+            ? (before.valid_to ?? null)
+            : input.validTo === null
+              ? null
+              : new Date(input.validTo);
+        if (nextValidTo !== null && nextValidTo.getTime() <= nextValidFrom.getTime()) {
+          throw new BadRequestException('validTo must be later than validFrom.');
+        }
 
         await tx.policyRuleCondition.deleteMany({ where: { policy_rule_id: ruleId } });
         await tx.policyRule.update({
@@ -103,6 +126,8 @@ export async function executeUpsertAbacPolicy(params: {
             target_action: normalizedAction,
             obligations: input.obligations as Prisma.InputJsonValue,
             is_active: input.isActive ?? before.is_active,
+            valid_from: nextValidFrom,
+            valid_to: nextValidTo,
             updated_at: new Date(),
             version: before.version + 1n,
             ...(conditionRows.length > 0

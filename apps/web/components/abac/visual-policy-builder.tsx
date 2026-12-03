@@ -161,7 +161,12 @@ export function VisualPolicyBuilder({
 
   const handleSelectTemplate = (tpl: PolicyTemplate) => {
     setSessionMinutesDraft(null);
-    updateRule(clonePolicyTemplate(tpl, departments));
+    const cloned = clonePolicyTemplate(tpl, departments);
+    // BUG-13: Giữ nguyên id số thực trong CSDL khi áp dụng mẫu dựng sẵn lên chính sách đang chỉnh sửa để gửi PUT thay vì POST/409.
+    updateRule({
+      ...cloned,
+      ...(/^\d+$/u.test(rule.id) ? { id: rule.id } : {}),
+    });
     setTemplateDialogOpen(false);
   };
 

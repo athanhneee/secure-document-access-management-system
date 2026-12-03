@@ -46,6 +46,29 @@ export const STRICT_ISO_DATE_PATTERN =
 
 const CLOCK_ONLY_TIME_PATTERN = /^(\d{2}):(\d{2})(?::(\d{2}))?$/u;
 
+const REQUIRED_SIMULATION_ATTRIBUTES = [
+  'subject.clearanceRank',
+  'subject.departmentId',
+  'subject.employmentStatus',
+  'resource.classificationRank',
+  'resource.ownerId',
+  'resource.departmentId',
+  'resource.category',
+  'resource.status',
+  'environment.currentTime',
+  'environment.ip',
+  'environment.trustedNetwork',
+  'environment.deviceTrust',
+  'environment.mfa',
+  'environment.riskScore',
+] as const;
+
+function hasMissingRequiredSimulationAttributes(
+  flatAttributes: Record<string, RuntimeValue>,
+): boolean {
+  return REQUIRED_SIMULATION_ATTRIBUTES.some((key) => isMissingAttribute(flatAttributes[key]));
+}
+
 function flattenSimulationContext(
   subject: SimulationSubject,
   resource: SimulationResource,
@@ -103,7 +126,7 @@ export function parseStrictIsoTimestamp(value: string): number | null {
 
 /**
  * Thuật toán: Chuẩn hóa thời điểm giả lập từ chuỗi giờ `<input type="time">` (`HH:MM[:SS]`) hoặc chuỗi ISO-8601 đầy đủ sang đối tượng `Date`.
- * Ghép `HH:MM[:SS]` vào ngày hiện tại theo múi giờ máy trạm trước khi đối chiếu khung hiệu lực `[validFrom, validTo)` hoặc đổi sang `tw.timeZone` (BUG-039).
+ * Ghép `HH:MM[:SS]` trực tiếp theo múi giờ chuẩn Việt Nam `Asia/Ho_Chi_Minh` (`+07:00`) để không bị lệch múi giờ trên máy trạm/CI chạy UTC (BUG-13).
  */
 export function resolveSimulationDate(raw: string): Date | null {
   const trimmed = raw.trim();
@@ -115,8 +138,17 @@ export function resolveSimulationDate(raw: string): Date | null {
     const minutes = Number(clockMatch[2]);
     const secs = Number(clockMatch[3] ?? '0');
     if (hours > 23 || minutes > 59 || secs > 59) return null;
-    const now = new Date();
-    return new Date(now.getFullYear(), now.getMonth(), now.getDate(), hours, minutes, secs, 0);
+    const vnDate = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Ho_Chi_Minh',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+    const hh = String(hours).padStart(2, '0');
+    const mm = String(minutes).padStart(2, '0');
+    const ss = String(secs).padStart(2, '0');
+    const parsedVn = new Date(`${vnDate}T${hh}:${mm}:${ss}+07:00`);
+    return Number.isFinite(parsedVn.getTime()) ? parsedVn : null;
   }
 
   const strictIso = parseStrictIsoTimestamp(trimmed);
@@ -218,7 +250,15 @@ export function evaluatePolicySimulation(
   resource: SimulationResource,
   environment: SimulationEnvironment,
 ): SimulationResult {
-  if (subject.clearanceRank === null || resource.classificationRank === null) {
+  const simDate = resolveSimulationDate(environment.currentTime);
+  const flatAttributes = flattenSimulationContext(subject, resource, environment);
+
+  if (
+    !simDate ||
+    subject.clearanceRank === null ||
+    resource.classificationRank === null ||
+    hasMissingRequiredSimulationAttributes(flatAttributes)
+  ) {
     return {
       decision: 'DENY',
       reasonCode: 'MISSING_REQUIRED_ATTRIBUTE',
@@ -237,17 +277,6 @@ export function evaluatePolicySimulation(
       obligations: [],
       groupEvaluations: [],
       bellLaPadulaBlocked: true,
-    };
-  }
-
-  const simDate = resolveSimulationDate(environment.currentTime);
-  if (!simDate) {
-    return {
-      decision: 'DENY',
-      reasonCode: 'MISSING_REQUIRED_ATTRIBUTE',
-      matchedRuleCodes: [],
-      obligations: [],
-      groupEvaluations: [],
     };
   }
 
@@ -274,7 +303,6 @@ export function evaluatePolicySimulation(
     };
   }
 
-  const flatAttributes = flattenSimulationContext(subject, resource, environment);
   const groupEvaluations = evaluateRuleGroups(activeRule, flatAttributes);
 
   if (!groupEvaluations.some((g) => g.satisfied)) {
@@ -318,7 +346,15 @@ export function evaluatePolicySetSimulation(
   resource: SimulationResource,
   environment: SimulationEnvironment,
 ): SimulationResult {
-  if (subject.clearanceRank === null || resource.classificationRank === null) {
+  const simDate = resolveSimulationDate(environment.currentTime);
+  const flatAttributes = flattenSimulationContext(subject, resource, environment);
+
+  if (
+    !simDate ||
+    subject.clearanceRank === null ||
+    resource.classificationRank === null ||
+    hasMissingRequiredSimulationAttributes(flatAttributes)
+  ) {
     return {
       decision: 'DENY',
       reasonCode: 'MISSING_REQUIRED_ATTRIBUTE',
@@ -341,20 +377,7 @@ export function evaluatePolicySetSimulation(
     };
   }
 
-  const simDate = resolveSimulationDate(environment.currentTime);
-  if (!simDate) {
-    return {
-      decision: 'DENY',
-      reasonCode: 'MISSING_REQUIRED_ATTRIBUTE',
-      matchedRuleCodes: [],
-      obligations: [],
-      groupEvaluations: [],
-      ruleEvaluations: [],
-    };
-  }
   const nowMs = simDate.getTime();
-
-  const flatAttributes = flattenSimulationContext(subject, resource, environment);
   const sortedRules = [...rules].sort(
     (left, right) =>
       left.priority - right.priority ||

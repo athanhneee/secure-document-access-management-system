@@ -63,13 +63,19 @@ export function EditDocumentModal({
   const trimmedTitle = title.trim();
 
   const hasCurrentDeptInList = departments.some((d) => Number(d.id) === Number(departmentId));
+  const fallbackDeptId =
+    document?.departmentId ??
+    (Number.isFinite(departmentId) && departmentId > 0 ? departmentId : undefined);
   const departmentOptions: DepartmentLookupItem[] =
-    !hasCurrentDeptInList && document?.departmentId
+    !hasCurrentDeptInList && fallbackDeptId
       ? [
           {
-            id: document.departmentId,
-            code: String(document.departmentId),
-            name: document.departmentName || `Phòng ban #${document.departmentId}`,
+            id: fallbackDeptId,
+            code: String(fallbackDeptId),
+            name:
+              document?.departmentName && document.departmentName !== '—'
+                ? document.departmentName
+                : `Phòng ban #${fallbackDeptId}`,
           },
           ...departments,
         ]

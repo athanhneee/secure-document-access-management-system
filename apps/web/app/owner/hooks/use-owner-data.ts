@@ -105,6 +105,7 @@ export function useOwnerData(activeTab: OwnerTab | null, searchQuery = '') {
     [],
   );
   const [usersLookup, setUsersLookup] = useState<UserLookupItem[]>([]);
+  const [transferUsersLookup, setTransferUsersLookup] = useState<UserLookupItem[]>([]);
   const [rolesLookup, setRolesLookup] = useState<RoleLookupItem[]>([]);
 
   const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>([]);
@@ -147,6 +148,7 @@ export function useOwnerData(activeTab: OwnerTab | null, searchQuery = '') {
   const levelsLoadedRef = useRef(false);
   const deptsLoadedRef = useRef(false);
   const usersLookupLoadedRef = useRef(false);
+  const transferUsersLookupLoadedRef = useRef(false);
   const rolesLookupLoadedRef = useRef(false);
 
   const [isLoading, setIsLoading] = useState(true);
@@ -245,6 +247,20 @@ export function useOwnerData(activeTab: OwnerTab | null, searchQuery = '') {
     }
     syncGrantLookups();
   }, [canLookupRoles, canLookupUsers, syncGrantLookups]);
+
+  // BUG-20: Tải riêng danh sách ứng viên nhận bàn giao quyền sở hữu có năng lực `DOCUMENT:MANAGE` để loại trừ `DOCUMENT_READER` và các tài khoản SoD.
+  const ensureTransferUsersLookup = useCallback(async () => {
+    if (!canLookupUsers || transferUsersLookupLoadedRef.current) return;
+    try {
+      const res = await apiClient<{ data: UserLookupItem[] }>(
+        '/users/lookup?capability=DOCUMENT_MANAGE',
+      );
+      setTransferUsersLookup(res.data || []);
+      transferUsersLookupLoadedRef.current = true;
+    } catch {
+      // Giữ danh sách rỗng nếu không thể tra cứu; modal hiển thị trạng thái rỗng an toàn.
+    }
+  }, [canLookupUsers]);
 
   const ensureGrantDocuments = useCallback(async (): Promise<DocumentItem[]> => {
     if (!canDiscoverDocs) return docsRef.current.filter((d) => d.status === 'ACTIVE');
@@ -804,6 +820,7 @@ export function useOwnerData(activeTab: OwnerTab | null, searchQuery = '') {
   useEffect(() => {
     let reqTimer: ReturnType<typeof setTimeout> | null = null;
     let grantTimer: ReturnType<typeof setTimeout> | null = null;
+    let docTimer: ReturnType<typeof setTimeout> | null = null;
 
     const unsubRequests = subscribeRealtimeEvent('ACCESS_REQUEST_UPDATED', () => {
       if (!canViewRequests) return;
@@ -823,13 +840,26 @@ export function useOwnerData(activeTab: OwnerTab | null, searchQuery = '') {
       }, 120);
     });
 
+    // BUG-18: Đồng bộ tức thì danh sách tài liệu khi nhận DOCUMENT_UPDATED (chuyển chủ sở hữu, lưu trữ, tái phân loại).
+    const unsubDocs = subscribeRealtimeEvent('DOCUMENT_UPDATED', () => {
+      activeOwnedDocsLoadedRef.current = false;
+      if (!canDiscoverDocs || !loadedTabsRef.current.has('documents')) return;
+      if (docTimer) clearTimeout(docTimer);
+      docTimer = setTimeout(() => {
+        docTimer = null;
+        void loadTab('documents', { silent: true, force: true });
+      }, 120);
+    });
+
     return () => {
       unsubRequests();
       unsubGrants();
+      unsubDocs();
       if (reqTimer) clearTimeout(reqTimer);
       if (grantTimer) clearTimeout(grantTimer);
+      if (docTimer) clearTimeout(docTimer);
     };
-  }, [canViewGrants, canViewRequests, loadTab]);
+  }, [canDiscoverDocs, canViewGrants, canViewRequests, loadTab]);
 
   return {
     documents,
@@ -862,6 +892,7 @@ export function useOwnerData(activeTab: OwnerTab | null, searchQuery = '') {
     businessCategories,
     classificationLevels,
     usersLookup,
+    transferUsersLookup,
     rolesLookup,
     auditLogs,
     auditPage,
@@ -883,6 +914,7 @@ export function useOwnerData(activeTab: OwnerTab | null, searchQuery = '') {
     loadAuditLogs,
     ensureUploadLookups,
     ensureGrantLookups,
+    ensureTransferUsersLookup,
     ensureGrantDocuments,
     invalidateGrants,
     refreshData,

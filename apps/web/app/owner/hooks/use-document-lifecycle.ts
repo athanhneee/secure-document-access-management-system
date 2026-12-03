@@ -4,6 +4,7 @@ import { useRef, useState, type Dispatch, type FormEvent, type SetStateAction } 
 import { formatRetentionDateIso } from '@sda/contracts';
 import { apiClient, ApiError } from '@/lib/api-client';
 import { applyOptimisticStatusById, removeOptimisticById } from '@/lib/optimistic-state';
+import { shouldWarnGrantClearance } from '../grant-helpers';
 import {
   isClassificationAllowedForClearance,
   validateRetentionDateInput,
@@ -28,6 +29,7 @@ interface UseDocumentLifecycleParams {
   userClearanceRank?: number | null | undefined;
   ensureUploadLookups?: (() => Promise<void>) | undefined;
   ensureGrantLookups?: (() => Promise<void>) | undefined;
+  ensureTransferUsersLookup?: (() => Promise<void>) | undefined;
   onVersionPromoted?: ((docId: string, versionNo: number) => void) | undefined;
   invalidateGrants?: (() => Promise<void>) | undefined;
   refreshData: (options?: { silent?: boolean; scope?: OwnerTab }) => Promise<void>;
@@ -52,6 +54,7 @@ export function useDocumentLifecycle({
   userClearanceRank,
   ensureUploadLookups,
   ensureGrantLookups,
+  ensureTransferUsersLookup,
   onVersionPromoted,
   invalidateGrants,
   refreshData,
@@ -103,7 +106,21 @@ export function useDocumentLifecycle({
   const [isTransferringOwner, setIsTransferringOwner] = useState(false);
 
   const [settingVersionNo, setSettingVersionNo] = useState<number | null>(null);
-  const transferNewOwnerId = transferNewOwnerOverride || eligibleTransferUsers[0]?.id || '';
+  const firstSufficientTransferCandidate = docForTransfer
+    ? eligibleTransferUsers.find(
+        (u) =>
+          !shouldWarnGrantClearance({
+            principalType: 'USER',
+            document: docForTransfer,
+            user: u,
+          }),
+      )
+    : undefined;
+  const transferNewOwnerId =
+    transferNewOwnerOverride ||
+    firstSufficientTransferCandidate?.id ||
+    eligibleTransferUsers[0]?.id ||
+    '';
 
   function setReclassifyOpen(nextOpen: boolean) {
     if (!nextOpen && isReclassifying) return;
@@ -320,27 +337,51 @@ export function useDocumentLifecycle({
       }
       formData.append('file', newVersionFile);
 
-      const res = await apiClient<{ versionNo: number }>('/documents/upload', {
-        method: 'POST',
-        body: formData,
-      });
-
-      try {
-        await apiClient(`/documents/${docForNewVersion.id}/current-version`, {
+      const res = await apiClient<{ versionNo: number; currentVersionNo?: number }>(
+        '/documents/upload',
+        {
           method: 'POST',
-          body: JSON.stringify({ versionNo: res.versionNo }),
-        });
-      } catch (vErr) {
-        console.warn('Could not auto-set current version:', vErr);
+          body: formData,
+        },
+      );
+
+      let promotionFailedMessage: string | null = null;
+      if (res.currentVersionNo !== res.versionNo) {
+        try {
+          await apiClient(`/documents/${docForNewVersion.id}/current-version`, {
+            method: 'POST',
+            body: JSON.stringify({ versionNo: res.versionNo }),
+          });
+        } catch (vErr) {
+          promotionFailedMessage =
+            vErr instanceof ApiError && vErr.message
+              ? vErr.message
+              : 'Phiên bản mới đã được tải lên nhưng chưa thể tự động chuyển làm bản hiện hành. Vui lòng mở Lịch sử phiên bản để chọn bản hiện hành.';
+        }
       }
 
+      const targetDocId = docForNewVersion.id;
       const targetTitle = docForNewVersion.title;
       setIsUploadingVersion(false);
       setNewVersionOpenState(false);
       setDocForNewVersion(null);
       setNewVersionFile(null);
       setNewVersionNote('');
-      setMessage(`Đã tải lên phiên bản ${res.versionNo} cho tài liệu "${targetTitle}".`);
+      if (promotionFailedMessage) {
+        setErrorMessage(
+          `Đã tải lên phiên bản ${res.versionNo} cho "${targetTitle}", nhưng chưa đặt được làm bản hiện hành: ${promotionFailedMessage}`,
+        );
+      } else {
+        setDocuments((prev) =>
+          prev.map((item) =>
+            item.id === targetDocId ? { ...item, currentVersionNo: res.versionNo } : item,
+          ),
+        );
+        onVersionPromoted?.(targetDocId, res.versionNo);
+        setMessage(
+          `Đã tải lên và đặt phiên bản ${res.versionNo} làm bản hiện hành cho tài liệu "${targetTitle}".`,
+        );
+      }
       await refreshData({ silent: true, scope: 'documents' });
     } catch (err) {
       setDialogError(
@@ -428,6 +469,18 @@ export function useDocumentLifecycle({
         );
         if (Number.isFinite(resolvedDeptId) && resolvedDeptId > 0) {
           setEditDepartmentId(resolvedDeptId);
+          // BUG-20: Đồng bộ `departmentId` & `departmentName` lên `docForEditMeta` để EditDocumentModal giữ tùy chọn phòng ban hiện tại ngay cả khi nằm ngoài phạm vi tải lên.
+          const resolvedDeptName =
+            dto.departmentName || dto.department?.name || dto.departments?.name || undefined;
+          setDocForEditMeta((prev) =>
+            prev && prev.id === doc.id
+              ? {
+                  ...prev,
+                  departmentId: resolvedDeptId,
+                  ...(resolvedDeptName ? { departmentName: resolvedDeptName } : {}),
+                }
+              : prev,
+          );
         }
         setEditRetentionDate(
           formatRetentionDateIso(dto.retentionUntil ?? dto.retention_until) ?? '',
@@ -503,9 +556,10 @@ export function useDocumentLifecycle({
     setTransferNewOwnerOverride('');
     setTransferReason('');
     setTransferOwnerOpenState(true);
-    if (ensureGrantLookups) {
+    const loadTransferCandidates = ensureTransferUsersLookup ?? ensureGrantLookups;
+    if (loadTransferCandidates) {
       setIsLoadingTransferUsers(true);
-      void ensureGrantLookups().finally(() => {
+      void loadTransferCandidates().finally(() => {
         setIsLoadingTransferUsers(false);
       });
     }
@@ -516,6 +570,20 @@ export function useDocumentLifecycle({
     if (!docForTransfer) return;
     if (!transferNewOwnerId || !eligibleTransferUsers.some((u) => u.id === transferNewOwnerId)) {
       setDialogError('Vui lòng chọn chủ sở hữu mới hợp lệ để bàn giao.');
+      return;
+    }
+    const candidate = eligibleTransferUsers.find((u) => u.id === transferNewOwnerId);
+    if (
+      candidate &&
+      shouldWarnGrantClearance({
+        principalType: 'USER',
+        document: docForTransfer,
+        user: candidate,
+      })
+    ) {
+      setDialogError(
+        `Người nhận bàn giao ${candidate.fullName} có cấp thẩm quyền (Cấp ${candidate.clearanceRank}) thấp hơn mức độ mật của tài liệu (Cấp ${docForTransfer.classificationRank ?? 0}).`,
+      );
       return;
     }
     const trimmedReason = transferReason.trim();

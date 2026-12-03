@@ -14,6 +14,7 @@ export interface SearchResultItem {
   title: string;
   description: string | null;
   status: string;
+  departmentId: string | null;
   departmentName: string;
   classificationLevelName: string | null;
   classificationLevelCode: string | null;

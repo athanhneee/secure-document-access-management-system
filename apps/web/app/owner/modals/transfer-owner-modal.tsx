@@ -14,7 +14,7 @@ import {
 import { InteractiveHoverButton } from '@/components/ui/interactive-hover-button';
 import { Select } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
-import { formatUserLookupOptionLabel } from '../grant-helpers';
+import { formatUserLookupOptionLabel, shouldWarnGrantClearance } from '../grant-helpers';
 import type { DocumentItem, UserLookupItem } from '../types';
 
 interface TransferOwnerModalProps {
@@ -51,11 +51,18 @@ export function TransferOwnerModal({
   onSubmit,
 }: TransferOwnerModalProps) {
   const trimmedReason = reason.trim();
-  const hasSelectedUser = eligibleUsers.some((u) => u.id === newOwnerId);
+  const selectedUser = eligibleUsers.find((u) => u.id === newOwnerId) ?? null;
+  const hasSelectedUser = Boolean(selectedUser);
+  const clearanceInsufficient = shouldWarnGrantClearance({
+    principalType: 'USER',
+    document,
+    user: selectedUser,
+  });
   const isSubmitDisabled =
     isTransferring ||
     isLoadingUsers ||
     !hasSelectedUser ||
+    clearanceInsufficient ||
     trimmedReason.length < 1 ||
     trimmedReason.length > 500;
 
@@ -130,9 +137,26 @@ export function TransferOwnerModal({
               </Select>
             )}
             <p className="text-[11px] text-[#717171]">
-              Chủ sở hữu mới phải có quyền quản trị tài liệu (DOCUMENT:MANAGE), cấp thẩm quyền đủ
-              cho mức độ mật và không thuộc nhóm vai trò xung đột lợi ích (SoD).
+              Chỉ hiển thị người dùng đang hoạt động có quyền quản trị tài liệu (DOCUMENT:MANAGE) và
+              không thuộc nhóm vai trò xung đột lợi ích (SoD). Chủ sở hữu mới cần có cấp thẩm quyền
+              tối thiểu bằng mức độ mật của tài liệu (Cấp {document?.classificationRank ?? 0}).
             </p>
+            {clearanceInsufficient && selectedUser && (
+              <Alert variant="destructive" className="text-xs mt-1.5">
+                <AlertTriangle
+                  size={16}
+                  strokeWidth={1.75}
+                  className="shrink-0 text-[#C13515]"
+                  aria-hidden="true"
+                />
+                <AlertDescription className="ml-2 leading-relaxed">
+                  Người nhận bàn giao <strong>{selectedUser.fullName}</strong> hiện có cấp thẩm
+                  quyền (Cấp {selectedUser.clearanceRank}) thấp hơn mức độ mật của tài liệu (Cấp{' '}
+                  {document?.classificationRank ?? 0}). Vui lòng chọn chủ sở hữu đủ cấp thẩm quyền
+                  hoặc nâng bậc thẩm quyền trước khi bàn giao.
+                </AlertDescription>
+              </Alert>
+            )}
           </div>
 
           <div className="space-y-1">

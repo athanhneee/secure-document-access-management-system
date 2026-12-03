@@ -29,6 +29,7 @@ import { Card, CardContent } from '@/components/ui/card';
 import { DialogErrorProvider } from '@/components/ui/dialog';
 import { InteractiveHoverButton } from '@/components/ui/interactive-hover-button';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { filterGrantEligibleUsers } from './grant-helpers';
 import { useDocumentHistory } from './hooks/use-document-history';
 import { useDocumentLifecycle } from './hooks/use-document-lifecycle';
 import { useOwnerData, type OwnerTab } from './hooks/use-owner-data';
@@ -161,15 +162,20 @@ function OwnerWorkspaceContent() {
     setMessage: data.setMessage,
     setDialogError: data.setDialogError,
   });
+  const eligibleTransferUsers = useMemo(
+    () => filterGrantEligibleUsers(data.transferUsersLookup, user?.id),
+    [data.transferUsersLookup, user?.id],
+  );
   const lifecycle = useDocumentLifecycle({
     setDocuments: data.setDocuments,
     departments: uploadWizard.permittedDepartments,
     classificationLevels: data.classificationLevels,
     businessCategories: data.businessCategories,
-    eligibleTransferUsers: grantsControl.eligibleUsers,
+    eligibleTransferUsers,
     userClearanceRank: user?.clearanceRank,
     ensureUploadLookups: data.ensureUploadLookups,
     ensureGrantLookups: data.ensureGrantLookups,
+    ensureTransferUsersLookup: data.ensureTransferUsersLookup,
     onVersionPromoted: history.updateDocForVersionsCurrentNo,
     invalidateGrants: data.invalidateGrants,
     refreshData: data.refreshData,
@@ -515,7 +521,7 @@ function OwnerWorkspaceContent() {
           lifecycle={lifecycle}
           history={history}
           departments={uploadWizard.permittedDepartments}
-          eligibleTransferUsers={grantsControl.eligibleUsers}
+          eligibleTransferUsers={eligibleTransferUsers}
           canSetCurrentVersion={hasPermission('DOCUMENT_VERSION:CREATE')}
           classificationLevels={data.classificationLevels}
           businessCategories={data.businessCategories}

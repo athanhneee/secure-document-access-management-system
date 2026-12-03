@@ -489,6 +489,7 @@ export function useReaderCatalog() {
 
   useEffect(() => {
     let syncTimer: ReturnType<typeof setTimeout> | null = null;
+    let catalogTimer: ReturnType<typeof setTimeout> | null = null;
     const scheduleSync = () => {
       if (syncTimer) clearTimeout(syncTimer);
       syncTimer = setTimeout(() => {
@@ -497,16 +498,28 @@ export function useReaderCatalog() {
         void loadMyRequests({ silent: true });
       }, 150);
     };
+    const scheduleDocumentSync = () => {
+      if (catalogTimer) clearTimeout(catalogTimer);
+      catalogTimer = setTimeout(() => {
+        catalogTimer = null;
+        void loadCatalog({ silent: true });
+        void loadGrantedDocs({ silent: true });
+      }, 150);
+    };
 
     const unsubRequests = subscribeRealtimeEvent('ACCESS_REQUEST_UPDATED', scheduleSync);
     const unsubGrants = subscribeRealtimeEvent('ACCESS_GRANT_UPDATED', scheduleSync);
+    // BUG-18: Đồng bộ tức thì danh mục tài liệu & danh sách đã cấp quyền khi tài liệu bị lưu trữ hoặc thay đổi mức độ mật.
+    const unsubDocuments = subscribeRealtimeEvent('DOCUMENT_UPDATED', scheduleDocumentSync);
 
     return () => {
       unsubRequests();
       unsubGrants();
+      unsubDocuments();
       if (syncTimer) clearTimeout(syncTimer);
+      if (catalogTimer) clearTimeout(catalogTimer);
     };
-  }, [loadGrantedDocs, loadMyRequests]);
+  }, [loadCatalog, loadGrantedDocs, loadMyRequests]);
 
   const requestActions = useReaderRequestActions({
     myRequests,

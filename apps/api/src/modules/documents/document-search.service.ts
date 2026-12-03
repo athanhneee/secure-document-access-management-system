@@ -117,6 +117,7 @@ export class DocumentSearchService {
         title: string;
         description: string | null;
         status: string;
+        department_id?: string | bigint | number | null;
         department_name: string;
         classification_level_name: string | null;
         classification_level_code: string | null;
@@ -140,6 +141,7 @@ export class DocumentSearchService {
           LEFT(d."description", 200) AS "description",
           d."status"::text,
           d."retention_until",
+          d."department_id"::text AS "department_id",
           dep."name" AS "department_name",
           cl."name" AS "classification_level_name",
           cl."code" AS "classification_level_code",
@@ -186,6 +188,10 @@ export class DocumentSearchService {
         title: row.title,
         description: row.description,
         status: row.status,
+        departmentId:
+          row.department_id !== undefined && row.department_id !== null
+            ? String(row.department_id)
+            : null,
         departmentName: row.department_name,
         classificationLevelName: row.classification_level_name,
         classificationLevelCode: row.classification_level_code,

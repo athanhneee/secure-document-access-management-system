@@ -426,12 +426,12 @@ describe('BUG-039 — Local ABAC Simulator 1-to-1 Semantic Parity with Backend P
     );
 
     // 6. TIME_BETWEEN supports both HH:MM (<input type="time">) and full ISO with second precision & h23 midnight
+    // Clock-only inputs are anchored to Asia/Ho_Chi_Minh (+07:00) per BUG-13 regardless of host OS timezone (e.g. UTC CI runners).
     assert.ok(resolveSimulationDate('10:00') instanceof Date);
-    const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Ho_Chi_Minh';
     const businessHoursRule = makeSingleConditionRule({
       attribute: 'environment.currentTime',
       operator: 'TIME_BETWEEN',
-      expected: { start: '08:00:00', end: '17:30:00', timeZone: localTz },
+      expected: { start: '08:00:00', end: '17:30:00', timeZone: 'Asia/Ho_Chi_Minh' },
     });
     assert.equal(
       evaluatePolicySimulation(businessHoursRule, 'VIEW', baseSubject, baseResource, {

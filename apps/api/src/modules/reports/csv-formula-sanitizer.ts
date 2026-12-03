@@ -73,10 +73,9 @@ export function formatCsvRow(values: unknown[]): string {
 }
 
 /**
- * Thuật toán: Sinh tài liệu bảng CSV hoàn chỉnh theo lược đồ cột (Schema-Driven RFC 4180 CSV Builder)
- * Mục đích: Kết xuất danh sách bản ghi đối tượng thành nội dung tệp CSV chuẩn dòng kết thúc `\r\n` (CRLF).
- * Cơ chế hoạt động:
- *   - Định dạng dòng tiêu đề từ `columns.map(c => c.header)`, chiếu từng dòng dữ liệu theo thứ tự `columns.map(c => row[c.key])` qua `formatCsvRow`, rồi ghép nối bằng ký tự ngắt dòng chuẩn RFC 4180 `\r\n`.
+ * Thuật toán: Sinh tài liệu bảng CSV hoàn chỉnh theo lược đồ cột kèm UTF-8 BOM `\uFEFF` và CRLF `\r\n` (BUG-12).
+ * Mục đích: Kết xuất danh sách bản ghi đối tượng thành nội dung tệp CSV mở chuẩn tiếng Việt có dấu trên Microsoft Excel (Windows)
+ * và tuân thủ RFC 4180 CRLF.
  */
 export function generateCsv<T extends Record<string, unknown>>(
   rows: T[],
@@ -84,5 +83,5 @@ export function generateCsv<T extends Record<string, unknown>>(
 ): string {
   const headerLine = formatCsvRow(columns.map((c) => c.header));
   const dataLines = rows.map((row) => formatCsvRow(columns.map((c) => row[c.key])));
-  return [headerLine, ...dataLines].join('\r\n');
+  return `\uFEFF${[headerLine, ...dataLines].join('\r\n')}\r\n`;
 }

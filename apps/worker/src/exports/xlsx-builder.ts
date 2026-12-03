@@ -147,22 +147,31 @@ function buildDeflatedZipArchive(entries: ZipArchiveEntry[]): Buffer {
   return Buffer.concat([...localParts, centralDirBuffer, eocd]);
 }
 
+export interface XlsxExportColumn {
+  key: string;
+  header: string;
+}
+
 /**
- * Thuật toán: Tạo bộ đệm tệp `.xlsx` chuẩn OOXML gồm 5 thành phần XML tối giản với ô `inlineStr` đã khử công thức độc hại.
+ * Thuật toán: Tạo bộ đệm tệp `.xlsx` chuẩn OOXML gồm 5 thành phần XML tối giản với ô `inlineStr` đã khử công thức độc hại
+ * và dùng tiêu đề cột thân thiện (`col.header`) đồng bộ với `EXPORT_REPORT_SPECS` (BUG-12).
  */
 export function buildOoxmlXlsxBuffer(
   sheetTitle: string,
-  columns: string[],
+  rawColumns: ReadonlyArray<string | XlsxExportColumn>,
   rows: Record<string, unknown>[],
   sanitizeCell: (value: unknown) => string,
 ): Buffer {
+  const columns: XlsxExportColumn[] = rawColumns.map((col) =>
+    typeof col === 'string' ? { key: col, header: col } : { key: col.key, header: col.header },
+  );
   const colRefs = columns.map((_, idx) => toSpreadsheetColumnRef(idx));
   const sheetRowsXml: string[] = [];
 
   const headerCellsXml = columns
     .map(
       (col, idx) =>
-        `<c r="${colRefs[idx]!}1" t="inlineStr"><is><t xml:space="preserve">${escapeXml(sanitizeCell(col))}</t></is></c>`,
+        `<c r="${colRefs[idx]!}1" t="inlineStr"><is><t xml:space="preserve">${escapeXml(sanitizeCell(col.header))}</t></is></c>`,
     )
     .join('');
   sheetRowsXml.push(`<row r="1">${headerCellsXml}</row>`);
@@ -173,7 +182,7 @@ export function buildOoxmlXlsxBuffer(
     const cellsXml = columns
       .map(
         (col, colIdx) =>
-          `<c r="${colRefs[colIdx]!}${excelRowNum}" t="inlineStr"><is><t xml:space="preserve">${escapeXml(sanitizeCell(row[col]))}</t></is></c>`,
+          `<c r="${colRefs[colIdx]!}${excelRowNum}" t="inlineStr"><is><t xml:space="preserve">${escapeXml(sanitizeCell(row[col.key]))}</t></is></c>`,
       )
       .join('');
     sheetRowsXml.push(`<row r="${excelRowNum}">${cellsXml}</row>`);

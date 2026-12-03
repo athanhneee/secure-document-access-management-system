@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { inflateRawSync } from 'node:zlib';
+import { PDFDocument } from 'pdf-lib';
 import { formatExportPayload, sanitizeSpreadsheetCell } from '../dist/exports/export-formatter.js';
 import { processPendingExportJobs } from '../dist/export-processor-job.js';
 
@@ -28,7 +29,7 @@ function readZipXmlEntries(zipBuffer) {
   return entries;
 }
 
-test('ExportFormatter — neutralizes formula injection, emits standard OOXML .xlsx ZIP and multi-page %PDF-1.4 without 55-row cap', () => {
+test('ExportFormatter — neutralizes formula injection, emits UTF-8 BOM CSV, friendly EXPORT_REPORT_SPECS headers, OOXML .xlsx and multi-page Unicode PDF', async () => {
   for (const payload of [
     "=CMD|' /C calc'!A0",
     '  +SUM(A1:A2)',
@@ -51,15 +52,19 @@ test('ExportFormatter — neutralizes formula injection, emits standard OOXML .x
     },
   ];
 
-  const csv = formatExportPayload('SECURITY_ALERTS', 'CSV', rows);
+  const csv = await formatExportPayload('SECURITY_ALERTS', 'CSV', rows);
   assert.equal(csv.extension, 'csv');
-  assert.ok(csv.buffer.toString('utf8').includes("'  =HYPERLINK"));
+  const csvStr = csv.buffer.toString('utf8');
+  assert.equal(csvStr.startsWith('\uFEFF'), true, 'CSV must begin with UTF-8 BOM for Excel');
+  assert.ok(csvStr.includes('\r\n'), 'CSV must use CRLF line endings');
+  assert.ok(csvStr.startsWith('\uFEFFAlert ID,Alert Type,Severity,Status,Title,'));
+  assert.ok(csvStr.includes("'  =HYPERLINK"));
 
-  const json = formatExportPayload('SECURITY_ALERTS', 'JSON', rows);
+  const json = await formatExportPayload('SECURITY_ALERTS', 'JSON', rows);
   const parsedJson = JSON.parse(json.buffer.toString('utf8'));
   assert.equal(parsedJson.rowCount, 1);
 
-  const excel = formatExportPayload('SECURITY_ALERTS', 'EXCEL', rows);
+  const excel = await formatExportPayload('SECURITY_ALERTS', 'EXCEL', rows);
   assert.equal(excel.extension, 'xlsx');
   assert.equal(excel.mimeType, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
   assert.deepEqual(excel.buffer.subarray(0, 4), Buffer.from([0x50, 0x4b, 0x03, 0x04]));
@@ -70,24 +75,33 @@ test('ExportFormatter — neutralizes formula injection, emits standard OOXML .x
   assert.ok(zipEntries.has('xl/_rels/workbook.xml.rels'));
   const sheetXml = zipEntries.get('xl/worksheets/sheet1.xml');
   assert.ok(sheetXml?.includes('t="inlineStr"'));
+  assert.ok(
+    sheetXml?.includes('Alert ID'),
+    'XLSX must use friendly header from EXPORT_REPORT_SPECS',
+  );
   assert.ok(sheetXml?.includes('&apos;  =HYPERLINK'));
   assert.ok(sheetXml?.includes('R&amp;D &lt;Alpha&gt;'));
 
   const manyRows = Array.from({ length: 95 }, (_, idx) => ({
     id: `row-${idx + 1}`,
-    title: `Báo cáo kiểm toán dòng số ${idx + 1} - Đầy đủ dữ liệu`,
+    title: `Phát hiện rò rỉ — Mật • Dòng ${idx + 1} (1.500.000₫)`,
     severity: 'HIGH',
     hash: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
   }));
-  const pdf = formatExportPayload('SECURITY_ALERTS', 'PDF', manyRows);
-  const pdfText = pdf.buffer.toString('latin1');
-  assert.ok(pdfText.startsWith('%PDF-1.4\n'));
-  assert.ok(!pdfText.includes('additional row(s) omitted'));
-  assert.ok(pdfText.includes('Page 1 of '));
-  assert.ok(pdfText.includes('row-95 |'));
-  assert.match(pdfText, /\/Count [3-9]/u);
-  assert.ok(pdfText.includes('\nxref\n'));
-  assert.ok(pdfText.endsWith('%%EOF\n'));
+  const pdf = await formatExportPayload('SECURITY_ALERTS', 'PDF', manyRows);
+  assert.equal(pdf.buffer.subarray(0, 4).toString('ascii'), '%PDF');
+  const loadedPdf = await PDFDocument.load(pdf.buffer);
+  assert.ok(loadedPdf.getPageCount() >= 3, 'Expected >= 3 pages for 95 multi-line records');
+  const firstPage = loadedPdf.getPage(0);
+  const { width, height } = firstPage.getSize();
+  assert.ok(width > height, 'Expected A4 Landscape orientation');
+  const plainPdfLatin1 = Buffer.from(await loadedPdf.save({ useObjectStreams: false })).toString(
+    'latin1',
+  );
+  assert.ok(
+    plainPdfLatin1.includes('NotoSans') && plainPdfLatin1.includes('/CIDFontType2'),
+    'Expected embedded NotoSans Unicode CIDFontType2 TrueType font',
+  );
 });
 
 test('ExportProcessorJob — claims PENDING job, pushes AES-256-GCM .dat to S3/R2 and writes atomically with SHA-256', async () => {

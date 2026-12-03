@@ -1,7 +1,7 @@
 'use client';
 
 import { useState } from 'react';
-import { Check, Copy, Download } from 'lucide-react';
+import { AlertTriangle, Check, Copy, Download } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { InteractiveHoverButton } from '@/components/ui/interactive-hover-button';
@@ -26,6 +26,7 @@ interface ExportQueueTabProps {
   exportJobs: ExportJobItem[];
   canExport?: boolean;
   downloadingJobId?: string | null;
+  stalledWarning?: string | null | undefined;
   onOpenExportModal: () => void;
   onDownloadExport: (job: ExportJobItem) => Promise<void>;
 }
@@ -45,6 +46,7 @@ export function ExportQueueTab({
   exportJobs,
   canExport = false,
   downloadingJobId = null,
+  stalledWarning = null,
   onOpenExportModal,
   onDownloadExport,
 }: ExportQueueTabProps) {
@@ -78,6 +80,20 @@ export function ExportQueueTab({
         )}
       </CardHeader>
       <CardContent className="p-0">
+        {stalledWarning && (
+          <div
+            role="alert"
+            className="mx-4 mb-3 flex items-start gap-2 rounded-[14px] border border-[#E07912]/40 bg-[#f7f7f7] p-3 text-xs text-[#222222]"
+          >
+            <AlertTriangle
+              size={16}
+              strokeWidth={1.75}
+              className="shrink-0 text-[#E07912] mt-0.5"
+              aria-hidden="true"
+            />
+            <span className="leading-relaxed">{stalledWarning}</span>
+          </div>
+        )}
         {/* Mobile 375px card view */}
         <div className="md:hidden divide-y divide-[#ebebeb]">
           {exportJobs.length === 0 ? (

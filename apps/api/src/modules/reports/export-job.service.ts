@@ -20,6 +20,7 @@ import { AuditWriterService } from '../audit/audit-writer.service.js';
 import type { AuthPrincipal } from '../auth/auth.types.js';
 import { AuthorizationService } from '../rbac/authorization.service.js';
 import { RealtimeEventsService } from '../realtime/realtime-events.service.js';
+import { resolveInternalWorkerHealthUrl } from '../security-operations/dlp-status.service.js';
 import {
   normalizeExportFilters,
   resolveExportAuthorizationScope,
@@ -60,6 +61,7 @@ export class ExportJobService {
     @Optional() private readonly auditWriter?: AuditWriterService,
     @Optional() private readonly authorization?: AuthorizationService,
     @Optional() private readonly realtime?: RealtimeEventsService,
+    @Optional() private readonly workerHealthProbe?: () => Promise<boolean>,
   ) {
     this.isInjectedDatabaseClient = Boolean(databaseClient);
     try {
@@ -79,13 +81,53 @@ export class ExportJobService {
     }
   }
 
-  private shouldExecuteInline(): boolean {
+  private async probeLocalWorkerHealthy(): Promise<boolean> {
+    if (typeof this.workerHealthProbe === 'function') {
+      return this.workerHealthProbe();
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 800);
+    try {
+      const response = await fetch(resolveInternalWorkerHealthUrl(), {
+        method: 'GET',
+        signal: controller.signal,
+      });
+      if (!response.ok) return false;
+      const body = (await response.json().catch(() => null)) as {
+        workerLoopAlive?: boolean;
+      } | null;
+      return body?.workerLoopAlive !== false;
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Thuật toán: Quyết định chế độ thực thi xuất báo cáo an toàn theo môi trường (`EXPORT_EXECUTION_MODE`, BUG-07):
+   *   - `inline`: chạy nền trực tiếp trong `@sda/api`.
+   *   - `worker`: giữ `PENDING` cho `@sda/worker`.
+   *   - `production` / `staging` (không đặt `inline`): luôn giữ `PENDING` cho `@sda/worker` (Fail-Closed).
+   *   - `development` (để trống hoặc `auto`): kiểm tra sức khỏe `@sda/worker` (timeout 800ms); nếu Worker tắt thì tự động fallback chạy inline để tránh treo `PENDING` vô hạn.
+   */
+  private async shouldExecuteInline(): Promise<boolean> {
     const mode = process.env['EXPORT_EXECUTION_MODE']?.trim().toLowerCase();
     if (mode === 'inline') return true;
     if (mode === 'worker') return false;
-    const nodeEnv = process.env['NODE_ENV']?.trim().toLowerCase();
+    const nodeEnv = (process.env['NODE_ENV'] ?? 'development').trim().toLowerCase();
     if (nodeEnv === 'production' || nodeEnv === 'staging') return false;
-    return nodeEnv === 'test' || this.isInjectedDatabaseClient;
+    if (mode !== 'auto' && (nodeEnv === 'test' || this.isInjectedDatabaseClient)) {
+      return true;
+    }
+    const workerAlive = await this.probeLocalWorkerHealthy();
+    if (!workerAlive) {
+      this.logger.warn(
+        'Worker health endpoint is unreachable in development; executing export job inline to avoid infinite PENDING state.',
+      );
+      return true;
+    }
+    return false;
   }
 
   private async recordAudit(
@@ -145,7 +187,7 @@ export class ExportJobService {
       expiresAt: expiresAt.toISOString(),
       correlationId: correlationId ?? null,
     });
-    if (this.shouldExecuteInline()) {
+    if (await this.shouldExecuteInline()) {
       const normalizedInput: CreateExportJobInput = {
         ...input,
         filterParams: persistedFilters,

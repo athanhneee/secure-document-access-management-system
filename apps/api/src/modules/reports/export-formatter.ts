@@ -2,7 +2,11 @@
  * Module: ExportFormatter — Động cơ dàn trang bảng biểu PDF đa trang (A4 Landscape `pdf-lib`) và kết xuất sổ tính Excel XLSX (`ExcelJS`) tích hợp phòng vệ Formula Injection.
  */
 import ExcelJS from 'exceljs';
-import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import { PDFDocument, rgb } from 'pdf-lib';
+import {
+  embedUnicodePdfFonts,
+  sanitizeUnicodePdfText,
+} from '../../config/unicode-pdf-font.helper.js';
 import { sanitizeCsvCell } from './csv-formula-sanitizer.js';
 
 export interface ExportColumn {
@@ -33,8 +37,9 @@ function wrapPdfCellText(
   rawText: string,
   measureWidth: (candidate: string) => number,
   maxWidth: number,
+  normalizeText: (input: string) => string = sanitizeForPdf,
 ): string[] {
-  const cleaned = sanitizeForPdf(rawText);
+  const cleaned = normalizeText(rawText);
   if (!cleaned) return [''];
   if (measureWidth(cleaned) <= maxWidth) return [cleaned];
 
@@ -104,8 +109,10 @@ export async function generatePdfTable(
   rows: Record<string, string>[],
 ): Promise<Buffer> {
   const pdfDoc = await PDFDocument.create();
-  const font = await pdfDoc.embedFont(StandardFonts.Helvetica);
-  const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+  const { font, fontBold, isUnicode, supportedCodePoints } = await embedUnicodePdfFonts(pdfDoc);
+  const normalizeText = isUnicode
+    ? (input: string) => sanitizeUnicodePdfText(input, supportedCodePoints)
+    : sanitizeForPdf;
 
   const pageWidth = 841.89;
   const pageHeight = 595.28;
@@ -118,10 +125,12 @@ export async function generatePdfTable(
   const maxHeaderWidth = Math.max(18, colWidth - 8);
 
   const wrappedHeaders = columns.map((col) =>
-    wrapPdfCellText(col.header, (s) => fontBold.widthOfTextAtSize(s, 7.5), maxHeaderWidth).slice(
-      0,
-      2,
-    ),
+    wrapPdfCellText(
+      col.header,
+      (s) => fontBold.widthOfTextAtSize(s, 7.5),
+      maxHeaderWidth,
+      normalizeText,
+    ).slice(0, 2),
   );
   const headerLineCount = Math.max(1, ...wrappedHeaders.map((h) => h.length));
   const headerBarHeight = Math.max(18, headerLineCount * 9.5 + 6);
@@ -143,6 +152,7 @@ export async function generatePdfTable(
         row[col.key] ?? '',
         (s) => font.widthOfTextAtSize(s, bodyFontSize),
         maxCellWidth,
+        normalizeText,
       ),
     );
     const totalCellLines = Math.max(1, ...wrappedCells.map((c) => c.length));
@@ -174,7 +184,7 @@ export async function generatePdfTable(
     pages.push(currentPageRows);
   }
 
-  const cleanTitle = sanitizeForPdf(title);
+  const cleanTitle = normalizeText(title);
   const generatedIso = new Date().toISOString();
 
   for (let pageIdx = 0; pageIdx < pages.length; pageIdx++) {

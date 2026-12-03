@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import type tls from 'node:tls';
 import { PrismaPg } from '@prisma/adapter-pg';
 import type pg from 'pg';
@@ -16,10 +17,39 @@ export interface ResolvedPgConfig {
   schema?: string;
 }
 
+function resolveMonorepoRootFrom(startDir: string, fallbackRelativeUp: string): string {
+  let current = path.resolve(startDir);
+  for (let depth = 0; depth < 8; depth += 1) {
+    if (fs.existsSync(path.join(current, 'pnpm-workspace.yaml'))) {
+      return current;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return path.resolve(startDir, fallbackRelativeUp);
+}
+
+/**
+ * Thuật toán: Phân giải đường dẫn tương đối chứng chỉ CA theo gốc monorepo trước (đồng nhất giữa `apps/api`, `apps/worker` và `packages/database` dưới `pnpm dev`),
+ * chỉ lùi về `process.cwd()` nếu không tìm thấy tệp tại gốc monorepo (BUG-07).
+ */
+export function resolveDatabaseCaCertPath(rawPath: string): string {
+  if (path.isAbsolute(rawPath)) {
+    return path.resolve(rawPath);
+  }
+  const monorepoRoot = resolveMonorepoRootFrom(import.meta.dirname, '../../..');
+  const anchored = path.resolve(monorepoRoot, rawPath);
+  if (fs.existsSync(anchored)) {
+    return anchored;
+  }
+  return path.resolve(rawPath);
+}
+
 /**
  * Giải thuật nạp chứng chỉ gốc (Root CA) phục vụ xác thực chuỗi tin cậy X.509 cho kết nối TLS PostgreSQL:
  * - Nếu chuỗi cấu hình bắt đầu bằng header PEM (`-----BEGIN CERTIFICATE-----`), nạp trực tiếp từ biến môi trường (hỗ trợ ký tự xuống dòng `\n` được escape).
- * - Ngược lại, coi giá trị là đường dẫn tệp chứng chỉ trên đĩa và đọc đồng bộ lúc khởi tạo pool.
+ * - Ngược lại, coi giá trị là đường dẫn tệp chứng chỉ trên đĩa (neo đường dẫn tương đối theo gốc monorepo) và đọc đồng bộ lúc khởi tạo pool.
  */
 function resolveCustomCaCertificate(rawCaCert: string | undefined): string | undefined {
   const trimmed = rawCaCert?.trim();
@@ -27,7 +57,7 @@ function resolveCustomCaCertificate(rawCaCert: string | undefined): string | und
   if (trimmed.includes('-----BEGIN CERTIFICATE-----')) {
     return trimmed.replace(/\\n/gu, '\n');
   }
-  return fs.readFileSync(trimmed, 'utf8');
+  return fs.readFileSync(resolveDatabaseCaCertPath(trimmed), 'utf8');
 }
 
 /**

@@ -7,8 +7,22 @@ import {
   subscribeRealtimeConnectionStatus,
   subscribeRealtimeEvent,
 } from '@/lib/realtime-events';
-import { mergeExportJobHistory, normalizeExportJob } from '../helpers';
+import {
+  findStalledPendingExportJobs,
+  formatStalledPendingWarning,
+  MAX_PENDING_POLL_WINDOW_MS,
+  mergeExportJobHistory,
+  normalizeExportJob,
+  PENDING_EXPORT_WARNING_THRESHOLD_MS,
+} from '../helpers';
 import type { ExportFormat, ExportJobItem } from '../types';
+
+export {
+  findStalledPendingExportJobs,
+  formatStalledPendingWarning,
+  MAX_PENDING_POLL_WINDOW_MS,
+  PENDING_EXPORT_WARNING_THRESHOLD_MS,
+};
 
 export function isAbortError(err: unknown, signal?: AbortSignal): boolean {
   if (signal?.aborted) return true;
@@ -32,17 +46,20 @@ function isTerminalExportRegression(
 }
 
 /**
- * Thuật toán: Đồng Bộ Tiến Độ Xuất Báo Cáo Thời Gian Thực Qua SSE & Đối Soát An Toàn Đơn Yêu Cầu (`useExportJobsPolling`)
+ * Thuật toán: Đồng Bộ Tiến Độ Xuất Báo Cáo Thời Gian Thực Qua SSE, Cảnh Báo Timeout `PENDING` 60s & Giới Hạn Polling (`useExportJobsPolling`, BUG-07)
  * Mục đích:
  *   - Cập nhật tức thì qua kênh SSE `EXPORT_JOB_UPDATED` (`PENDING` → `PROCESSING` → `COMPLETED` / `FAILED`).
- *   - Gom đối soát dự phòng về đúng 1 lời gọi `GET /reports/export` (triệt tiêu N+1), tự đối soát khi SSE kết nối lại và duy trì nhịp an toàn để không bao giờ kẹt `PENDING` nếu rơi gói Redis.
+ *   - Gom đối soát dự phòng về đúng 1 lời gọi `GET /reports/export` (triệt tiêu N+1), tự đối soát khi SSE kết nối lại.
+ *   - Cảnh báo rõ ràng sau 60 giây nếu tác vụ vẫn kẹt `PENDING` (Worker tắt) và ngừng polling nền sau cửa sổ tối đa để trình duyệt không xoay vô tận.
  */
 export function useExportJobsPolling(
   exportJobs: ExportJobItem[],
   setExportJobs: Dispatch<SetStateAction<ExportJobItem[]>>,
   enabled = true,
-) {
+): { stalledPendingCount: number; stalledPendingWarning: string | null } {
   const [isSseConnected, setIsSseConnected] = useState(() => isRealtimeStreamConnected());
+  const [stalledPendingCount, setStalledPendingCount] = useState(0);
+  const [allPendingPollExpired, setAllPendingPollExpired] = useState(false);
   const prevSseRef = useRef(isSseConnected);
 
   useEffect(() => {
@@ -77,16 +94,59 @@ export function useExportJobsPolling(
     };
   }, [enabled, setExportJobs]);
 
-  const activeJobIdsKey = exportJobs
-    .filter((job) => job.status === 'PENDING' || job.status === 'PROCESSING')
-    .map((job) => job.id)
+  const activeJobs = exportJobs.filter(
+    (job) => !job.isExpired && (job.status === 'PENDING' || job.status === 'PROCESSING'),
+  );
+  const activeJobIdsKey = activeJobs
+    .map((job) => `${job.id}:${job.status}:${job.createdAt}`)
     .join(',');
+
+  useEffect(() => {
+    if (!enabled || activeJobs.length === 0) {
+      // oxlint-disable-next-line react/set-state-in-effect
+      setStalledPendingCount(0);
+      setAllPendingPollExpired(false);
+      return;
+    }
+
+    const evaluateStalled = () => {
+      const nowMs = Date.now();
+      const stalled = findStalledPendingExportJobs(activeJobs, nowMs);
+      setStalledPendingCount(stalled.length);
+      const hasFreshOrProcessing = activeJobs.some((job) => {
+        if (job.status === 'PROCESSING') return true;
+        const createdMs = Date.parse(job.createdAt);
+        return !Number.isFinite(createdMs) || nowMs - createdMs < MAX_PENDING_POLL_WINDOW_MS;
+      });
+      setAllPendingPollExpired(!hasFreshOrProcessing);
+    };
+
+    evaluateStalled();
+
+    const nowMs = Date.now();
+    let nextWakeupMs = Number.POSITIVE_INFINITY;
+    for (const job of activeJobs) {
+      if (job.status !== 'PENDING') continue;
+      const createdMs = Date.parse(job.createdAt);
+      if (!Number.isFinite(createdMs)) continue;
+      const untilWarn = createdMs + PENDING_EXPORT_WARNING_THRESHOLD_MS - nowMs;
+      const untilStop = createdMs + MAX_PENDING_POLL_WINDOW_MS - nowMs;
+      if (untilWarn > 0) nextWakeupMs = Math.min(nextWakeupMs, untilWarn);
+      else if (untilStop > 0) nextWakeupMs = Math.min(nextWakeupMs, untilStop);
+    }
+
+    if (!Number.isFinite(nextWakeupMs)) return;
+    const timer = setTimeout(evaluateStalled, Math.max(100, nextWakeupMs + 50));
+    return () => clearTimeout(timer);
+    // activeJobIdsKey captures id/status/createdAt changes of activeJobs cleanly
+    // oxlint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeJobIdsKey, enabled]);
 
   useEffect(() => {
     const sseTransitioned = prevSseRef.current !== isSseConnected;
     prevSseRef.current = isSseConnected;
 
-    if (!enabled || !activeJobIdsKey) return;
+    if (!enabled || !activeJobIdsKey || allPendingPollExpired) return;
 
     let ignore = false;
     const controller = new AbortController();
@@ -123,5 +183,10 @@ export function useExportJobsPolling(
       clearInterval(timer);
       controller.abort();
     };
-  }, [activeJobIdsKey, enabled, isSseConnected, setExportJobs]);
+  }, [activeJobIdsKey, allPendingPollExpired, enabled, isSseConnected, setExportJobs]);
+
+  return {
+    stalledPendingCount,
+    stalledPendingWarning: formatStalledPendingWarning(stalledPendingCount),
+  };
 }

@@ -8,6 +8,7 @@ export {
   createDatabaseClient,
   disconnectDatabase,
   getDatabaseClient,
+  resolveDatabaseCaCertPath,
 } from './client.js';
 export {
   DatabaseConflictError,

@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import path from 'node:path';
 import { after, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   buildPgPoolConfig,
   businessTableCount,
   disconnectDatabase,
   getDatabaseClient,
+  resolveDatabaseCaCertPath,
 } from '../../dist/index.js';
 import { DatabaseConflictError } from '../../dist/errors.js';
 import { withSerializableTransaction } from '../../dist/transaction.js';
@@ -171,4 +174,20 @@ test('serializable transaction preserves application exceptions from the operati
     ),
     (error) => error === applicationError,
   );
+});
+
+test('[BUG-07] resolveDatabaseCaCertPath anchors existing relative paths to monorepo root regardless of process.cwd()', () => {
+  const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  const repoRoot = path.resolve(__dirname, '../../../..');
+  const prevCwd = process.cwd();
+  try {
+    process.chdir(path.join(repoRoot, 'apps/api'));
+    const resolved = resolveDatabaseCaCertPath('pnpm-workspace.yaml');
+    assert.equal(resolved, path.resolve(repoRoot, 'pnpm-workspace.yaml'));
+
+    const absPath = path.resolve(repoRoot, 'pnpm-workspace.yaml');
+    assert.equal(resolveDatabaseCaCertPath(absPath), absPath);
+  } finally {
+    process.chdir(prevCwd);
+  }
 });

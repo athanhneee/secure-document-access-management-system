@@ -11,13 +11,10 @@ import path from 'node:path';
 import nodemailer from 'nodemailer';
 import type { Transporter } from 'nodemailer';
 import { AppConfigService } from '../../config/config.service.js';
+import { resolveMonorepoPath } from '../../config/workspace-path.helper.js';
 
 const SMTP_TIMEOUT_MS = 5_000;
 const LOOPBACK_SMTP_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
-const DEFAULT_DEV_MAIL_SINK_DIR = path.resolve(
-  import.meta.dirname,
-  '../../../../../.local/mail-sink',
-);
 
 function isLoopbackDevFallbackAllowed(host: string, configuredEnv: string): boolean {
   const activeEnv = (process.env['NODE_ENV'] ?? configuredEnv).trim().toLowerCase();
@@ -103,8 +100,11 @@ export class ResetMailerService {
       ) {
         throw err;
       }
-      const sinkDir = path.resolve(
-        process.env['SDA_DEV_MAIL_SINK_DIR']?.trim() || DEFAULT_DEV_MAIL_SINK_DIR,
+      const sinkDir = resolveMonorepoPath(
+        process.env['SDA_DEV_MAIL_SINK_DIR'],
+        '.local/mail-sink',
+        import.meta.dirname,
+        '../../../../..',
       );
       await fsp.mkdir(sinkDir, { recursive: true, mode: 0o700 });
       const emlPath = path.join(sinkDir, `${Date.now()}-reset-${randomUUID()}.eml`);

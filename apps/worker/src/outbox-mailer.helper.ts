@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { createTransport, type Transporter } from 'nodemailer';
+import { resolveMonorepoPath } from './workspace-path.helper.js';
 
 /**
  * Thuật toán / Tổng quan module:
@@ -22,10 +23,21 @@ export interface OutboxEmailMessage {
 
 const SMTP_TIMEOUT_MS = 5_000;
 const LOOPBACK_SMTP_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
-export const DEFAULT_WORKER_MAIL_SINK_DIR = path.resolve(
+export const DEFAULT_WORKER_MAIL_SINK_DIR = resolveMonorepoPath(
+  undefined,
+  '.local/mail-sink',
   import.meta.dirname,
-  '../../../.local/mail-sink',
+  '../../..',
 );
+
+export function resolveWorkerMailSinkDir(): string {
+  return resolveMonorepoPath(
+    process.env['SDA_DEV_MAIL_SINK_DIR'],
+    '.local/mail-sink',
+    import.meta.dirname,
+    '../../..',
+  );
+}
 
 let cachedTransporterKey: string | null = null;
 let cachedTransporter: Transporter | null = null;
@@ -148,9 +160,7 @@ export async function deliverOutboxEmailViaSmtp(
     if (!isLoopbackDevMailSinkAllowed(smtpHost) || !isSmtpSocketFailure(err)) {
       throw err;
     }
-    const sinkDir = path.resolve(
-      process.env['SDA_DEV_MAIL_SINK_DIR']?.trim() || DEFAULT_WORKER_MAIL_SINK_DIR,
-    );
+    const sinkDir = resolveWorkerMailSinkDir();
     await fsp.mkdir(sinkDir, { recursive: true, mode: 0o700 });
     const emlPath = path.join(sinkDir, `${Date.now()}-outbox-${randomUUID()}.eml`);
     const emlContent = [

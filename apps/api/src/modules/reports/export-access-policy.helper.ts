@@ -6,19 +6,22 @@
  *   3. Khi tra cứu/tải chéo người dùng, bắt buộc đối chiếu bao đóng phòng ban `allowedDepartmentIds` với cả `filter_params.departmentId` và phòng ban của người tạo tác vụ.
  */
 import { BadRequestException, ForbiddenException } from '@nestjs/common';
-import * as path from 'node:path';
 import { AppErrorCode, type ExportType } from '@sda/contracts';
+import { resolveMonorepoPath } from '../../config/workspace-path.helper.js';
 import type { AuthPrincipal } from '../auth/auth.types.js';
 import type { AuthorizationService } from '../rbac/authorization.service.js';
 import { resolveExportAuthorizationScope } from './export-filter-scope.helper.js';
 
 /**
- * Thuật toán: Định vị thư mục lưu trữ tệp xuất báo cáo nhất quán giữa `@sda/api` và `@sda/worker` tại gốc monorepo (`.local/exports`) trừ khi có biến môi trường `EXPORT_STORAGE_DIR`.
+ * Thuật toán: Định vị thư mục lưu trữ tệp xuất báo cáo nhất quán giữa `@sda/api` và `@sda/worker` tại gốc monorepo (`.local/exports`);
+ * mọi giá trị tương đối trong `EXPORT_STORAGE_DIR` (như `.local/exports`) đều neo theo gốc monorepo thay vì `process.cwd()` (BUG-07).
  */
 export function resolveWorkspaceExportDir(): string {
-  return path.resolve(
-    process.env['EXPORT_STORAGE_DIR']?.trim() ||
-      path.resolve(import.meta.dirname, '../../../../../.local/exports'),
+  return resolveMonorepoPath(
+    process.env['EXPORT_STORAGE_DIR'],
+    '.local/exports',
+    import.meta.dirname,
+    '../../../../..',
   );
 }
 

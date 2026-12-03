@@ -54,27 +54,49 @@ function escapeCsvCell(value: unknown): string {
   return safe;
 }
 
-function resolveColumns(exportType: string, rows: Record<string, unknown>[]): string[] {
+interface ExportColumnHeader {
+  key: string;
+  header: string;
+}
+
+function resolveExportSchema(
+  exportType: string,
+  rows: Record<string, unknown>[],
+): { reportTitle: string; columns: ExportColumnHeader[] } {
   const spec = EXPORT_REPORT_SPECS[exportType as ExportType];
-  const colSet = new Set<string>(spec ? spec.columns.map((c) => c.key) : []);
+  const reportTitle = spec?.reportTitle ?? `SDA Forensic Export Report - ${exportType}`;
+  const columns: ExportColumnHeader[] = spec
+    ? spec.columns.map((c) => ({ key: c.key, header: c.header }))
+    : [];
+  const seenKeys = new Set<string>(columns.map((c) => c.key));
+
   for (const row of rows.slice(0, 50)) {
-    for (const key of Object.keys(row)) colSet.add(key);
+    for (const key of Object.keys(row)) {
+      if (!seenKeys.has(key)) {
+        seenKeys.add(key);
+        columns.push({ key, header: key });
+      }
+    }
   }
-  return colSet.size > 0 ? [...colSet] : ['id'];
+
+  return {
+    reportTitle,
+    columns: columns.length > 0 ? columns : [{ key: 'id', header: 'ID' }],
+  };
 }
 
 /**
- * Thuật toán: Điều phối kết xuất bộ đệm nhị phân theo định dạng yêu cầu (`CSV`, `JSON`, `EXCEL` `.xlsx`, `PDF` đa trang).
- * Dùng chung lược đồ cột và phong bì JSON từ `@sda/contracts` để đồng nhất 100% với `@sda/api`.
+ * Thuật toán: Điều phối kết xuất bộ đệm nhị phân theo định dạng yêu cầu (`CSV` có UTF-8 BOM & `\r\n`, `JSON`, `EXCEL` `.xlsx`, `PDF` Unicode tiếng Việt đa trang).
+ * Dùng chung tiêu đề cột `spec.columns[i].header`, `spec.reportTitle` và phong bì JSON từ `@sda/contracts` để đồng nhất 100% với `@sda/api` (BUG-12).
  */
-export function formatExportPayload(
+export async function formatExportPayload(
   exportType: string,
   rawFormat: string,
   rows: Record<string, unknown>[],
   generatedAt: Date = new Date(),
-): FormattedExportArtifact {
+): Promise<FormattedExportArtifact> {
   const format = rawFormat.trim().toUpperCase() as SupportedExportFormat;
-  const columns = resolveColumns(exportType, rows);
+  const { reportTitle, columns } = resolveExportSchema(exportType, rows);
 
   if (format === 'JSON') {
     const body = formatUnifiedExportJson(exportType, rows, generatedAt);
@@ -88,7 +110,7 @@ export function formatExportPayload(
   if (format === 'EXCEL') {
     // CONFLICT-RESOLVED: Nâng cấp định dạng EXCEL từ XML Spreadsheet 2003 (`.xls`) lên gói ZIP OOXML `.xlsx` chuẩn đồng nhất với `@sda/api`.
     return {
-      buffer: buildOoxmlXlsxBuffer(exportType, columns, rows, sanitizeSpreadsheetCell),
+      buffer: buildOoxmlXlsxBuffer(reportTitle, columns, rows, sanitizeSpreadsheetCell),
       mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
       extension: 'xlsx',
     };
@@ -96,18 +118,24 @@ export function formatExportPayload(
 
   if (format === 'PDF') {
     return {
-      buffer: buildMultiPagePdfReport(exportType, columns, rows, generatedAt, serializeValue),
+      buffer: await buildMultiPagePdfReport(
+        reportTitle,
+        columns,
+        rows,
+        generatedAt,
+        serializeValue,
+      ),
       mimeType: 'application/pdf',
       extension: 'pdf',
     };
   }
 
   const csvLines = [
-    columns.map((col) => escapeCsvCell(col)).join(','),
-    ...rows.map((row) => columns.map((col) => escapeCsvCell(row[col])).join(',')),
+    columns.map((col) => escapeCsvCell(col.header)).join(','),
+    ...rows.map((row) => columns.map((col) => escapeCsvCell(row[col.key])).join(',')),
   ];
   return {
-    buffer: Buffer.from(`${csvLines.join('\n')}\n`, 'utf8'),
+    buffer: Buffer.from(`\uFEFF${csvLines.join('\r\n')}\r\n`, 'utf8'),
     mimeType: 'text/csv; charset=utf-8',
     extension: 'csv',
   };

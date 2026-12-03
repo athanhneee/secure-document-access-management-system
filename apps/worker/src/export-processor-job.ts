@@ -15,6 +15,7 @@ import {
 import { parseFilterParams, queryExportDataset } from './export-query.helper.js';
 import { publishWorkerRealtimeEvent } from './realtime-redis-publisher.js';
 import { recordWorkerJobRun, setExportQueueDepth } from './worker-metrics.js';
+import { resolveMonorepoPath } from './workspace-path.helper.js';
 
 /**
  * Thuật toán / Tổng quan module:
@@ -27,10 +28,24 @@ import { recordWorkerJobRun, setExportQueueDepth } from './worker-metrics.js';
 
 type PrismaClient = ReturnType<typeof getDatabaseClient>;
 
-export const DEFAULT_EXPORT_STORAGE_DIR = path.resolve(
+export const DEFAULT_EXPORT_STORAGE_DIR = resolveMonorepoPath(
+  undefined,
+  '.local/exports',
   import.meta.dirname,
-  '../../../.local/exports',
+  '../../..',
 );
+
+export function resolveWorkerExportStorageDir(explicitBaseDir?: string): string {
+  if (explicitBaseDir && explicitBaseDir.trim().length > 0) {
+    return path.resolve(explicitBaseDir);
+  }
+  return resolveMonorepoPath(
+    process.env['EXPORT_STORAGE_DIR'],
+    '.local/exports',
+    import.meta.dirname,
+    '../../..',
+  );
+}
 const DEFAULT_BATCH_SIZE = 10;
 export const EXPORT_PROCESSING_LEASE_MS = 15 * 60_000;
 const EXPORT_MAGIC = Buffer.from('SDEA\x01', 'binary');
@@ -232,10 +247,7 @@ export async function processPendingExportJobs(options?: {
   const batchSize = options?.batchSize ?? DEFAULT_BATCH_SIZE;
   const now = options?.now ?? new Date();
   const leaseMs = Math.max(options?.leaseMs ?? EXPORT_PROCESSING_LEASE_MS, 60_000);
-  const resolvedBaseDir = path.resolve(
-    options?.exportBaseDir ??
-      (process.env['EXPORT_STORAGE_DIR']?.trim() || DEFAULT_EXPORT_STORAGE_DIR),
-  );
+  const resolvedBaseDir = resolveWorkerExportStorageDir(options?.exportBaseDir);
 
   const s3Enabled = resolveWorkerExportS3Config() !== null;
   await fsp.mkdir(resolvedBaseDir, { recursive: true }).catch((err) => {
@@ -283,7 +295,7 @@ export async function processPendingExportJobs(options?: {
 
       const filterParams = parseFilterParams(job.filter_params);
       const rows = await queryExportDataset(database, job.export_type, filterParams);
-      const artifact = formatExportPayload(job.export_type, job.format, rows, now);
+      const artifact = await formatExportPayload(job.export_type, job.format, rows, now);
 
       const finalPath = path.resolve(resolvedBaseDir, `${safeId}.dat`);
       const rel = path.relative(resolvedBaseDir, finalPath);

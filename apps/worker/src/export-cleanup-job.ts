@@ -8,6 +8,7 @@ import {
   resolveWorkerExportS3Config,
 } from './exports/export-s3-storage.js';
 import { recordWorkerJobRun } from './worker-metrics.js';
+import { resolveMonorepoPath } from './workspace-path.helper.js';
 
 /**
  * Thuật toán / Tổng quan module:
@@ -18,10 +19,24 @@ import { recordWorkerJobRun } from './worker-metrics.js';
 
 type PrismaClient = ReturnType<typeof getDatabaseClient>;
 
-export const DEFAULT_EXPORT_CLEANUP_DIR = path.resolve(
+export const DEFAULT_EXPORT_CLEANUP_DIR = resolveMonorepoPath(
+  undefined,
+  '.local/exports',
   import.meta.dirname,
-  '../../../.local/exports',
+  '../../..',
 );
+
+export function resolveWorkerExportCleanupDir(explicitBaseDir?: string): string {
+  if (explicitBaseDir && explicitBaseDir.trim().length > 0) {
+    return path.resolve(explicitBaseDir);
+  }
+  return resolveMonorepoPath(
+    process.env['EXPORT_STORAGE_DIR'],
+    '.local/exports',
+    import.meta.dirname,
+    '../../..',
+  );
+}
 
 export interface ExportCleanupResult {
   expiredJobsCleaned: number;
@@ -40,10 +55,7 @@ export async function cleanExpiredExportJobs(options?: {
 }): Promise<ExportCleanupResult> {
   const database = options?.databaseClient ?? getDatabaseClient();
   const now = options?.now ?? new Date();
-  const resolvedBaseDir = path.resolve(
-    options?.exportBaseDir ??
-      (process.env['EXPORT_STORAGE_DIR']?.trim() || DEFAULT_EXPORT_CLEANUP_DIR),
-  );
+  const resolvedBaseDir = resolveWorkerExportCleanupDir(options?.exportBaseDir);
 
   let expiredJobsCleaned = 0;
   let filesDeleted = 0;

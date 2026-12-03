@@ -8,7 +8,7 @@
 import { ForbiddenException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import type { getDatabaseClient } from '@sda/database';
-import { AppErrorCode } from '@sda/contracts';
+import { AppErrorCode, resolveRetentionCeilingUtc } from '@sda/contracts';
 import type { AccessGrantsService } from '../access-grants/access-grants.service.js';
 import {
   isDocumentDepartmentWithinRoleScope,
@@ -162,7 +162,8 @@ async function resolveEligibleGrantReadOnly(params: {
   if (isOwner) {
     if (!(await checkUserClearance(database, userId, documentRank, now))) return null;
     if (action === 'DOWNLOAD' && !classAllowDownload) return null;
-    if (documentRetentionUntil && documentRetentionUntil <= now) return null;
+    const ownerRetentionCeiling = resolveRetentionCeilingUtc(documentRetentionUntil);
+    if (ownerRetentionCeiling && ownerRetentionCeiling <= now) return null;
 
     const existingOwnerGrant = await database.accessGrant.findFirst({
       where: {
@@ -332,9 +333,10 @@ export async function ensurePermittedOwnerSystemGrant(params: {
       resolvedRetentionUntil = docRow?.retention_until ?? null;
     }
 
+    const retentionCeiling = resolveRetentionCeilingUtc(resolvedRetentionUntil);
     const clampedValidUntil =
-      resolvedRetentionUntil && resolvedRetentionUntil < defaultValidUntil
-        ? resolvedRetentionUntil
+      retentionCeiling && retentionCeiling < defaultValidUntil
+        ? retentionCeiling
         : defaultValidUntil;
     if (clampedValidUntil <= now) {
       throw new ForbiddenException({

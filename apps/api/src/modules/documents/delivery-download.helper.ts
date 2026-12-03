@@ -9,6 +9,7 @@ import type { getDatabaseClient } from '@sda/database';
 import { AppErrorCode } from '@sda/contracts';
 import type { AuthPrincipal, RequestContext } from '../auth/auth.types.js';
 import type { AccessGrantsService } from '../access-grants/access-grants.service.js';
+import type { RealtimeEventsService } from '../realtime/realtime-events.service.js';
 import type {
   WatermarkDocumentData,
   WatermarkEngineService,
@@ -36,6 +37,7 @@ export async function executeControlledDownload(params: {
   watermarkEngine: WatermarkEngineService;
   grantsService: AccessGrantsService;
   audit: DocumentDeliveryAuditService;
+  realtime?: RealtimeEventsService | undefined;
   documentId: string;
   sessionId: string;
   principal: AuthPrincipal;
@@ -50,6 +52,7 @@ export async function executeControlledDownload(params: {
     watermarkEngine,
     grantsService,
     audit,
+    realtime,
     documentId,
     sessionId,
     principal,
@@ -242,7 +245,7 @@ export async function executeControlledDownload(params: {
     context,
   );
 
-  // Thuật toán: Tự động chuyển phiên tải xuống sang trạng thái `ENDED` sau khi đã hoàn tất xuất tệp để không để lại phiên ảo trên SOC (V-10).
+  // Thuật toán: Tự động chuyển phiên tải xuống sang trạng thái `ENDED` và phát SSE ngay cho SOC để không treo phiên ảo trên bảng phiên hoạt động (`V-10`, `BUG-16`).
   if (typeof database?.accessSession?.updateMany === 'function') {
     await database.accessSession
       .updateMany({
@@ -258,6 +261,20 @@ export async function executeControlledDownload(params: {
       })
       .catch(() => undefined);
   }
+
+  realtime?.publish({
+    type: 'ACCESS_SESSION_UPDATED',
+    targetRoles: ['SECURITY_OFFICER'],
+    targetDepartmentId: document.department_id?.toString() ?? null,
+    targetUserIds: [principal.userId.toString()],
+    payload: {
+      id: sessionId,
+      sessionId,
+      documentId,
+      status: 'ENDED',
+      action: 'ENDED',
+    },
+  });
 
   return {
     buffer: fileBuffer,

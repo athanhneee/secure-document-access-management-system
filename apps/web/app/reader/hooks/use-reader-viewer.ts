@@ -81,14 +81,21 @@ export function useReaderViewer({ setMessage, setErrorMessage }: UseReaderViewer
     previewOpenRef.current = previewOpen;
   }, [previewOpen]);
 
+  // BUG-16: Kết thúc phiên đọc sạch sẽ cả khi đóng tab / tải lại trang (`pagehide`) lẫn unmount, có khóa chống gửi trùng.
   useEffect(() => {
+    const flushActiveSession = () => {
+      const sid = activeSessionIdRef.current;
+      if (!sid) return;
+      activeSessionIdRef.current = null;
+      endAccessSessionFireAndForget(sid);
+    };
+
+    window.addEventListener('pagehide', flushActiveSession);
     return () => {
+      window.removeEventListener('pagehide', flushActiveSession);
       previewAbortRef.current?.abort();
       previewAbortRef.current = null;
-      if (activeSessionIdRef.current) {
-        endAccessSessionFireAndForget(activeSessionIdRef.current);
-        activeSessionIdRef.current = null;
-      }
+      flushActiveSession();
     };
   }, []);
 
@@ -124,13 +131,15 @@ export function useReaderViewer({ setMessage, setErrorMessage }: UseReaderViewer
     [closePreviewLocally],
   );
 
-  // Thuật toán: Tự động đóng ngay trình xem tài liệu khi nhận SSE thu hồi quyền hoặc ngắt phiên từ SOC/Chủ sở hữu (`V-05`, `V-24`).
+  // Thuật toán: Tự động đóng ngay trình xem tài liệu khi nhận SSE thu hồi chính xác phiên/quyền đang mở (`V-05`, `V-24`, `BUG-15`).
   useEffect(() => {
     const unsubGrant = subscribeRealtimeEvent<{
       id?: string;
       documentId?: string;
       action?: string;
       status?: string;
+      revokedGrantIds?: string[];
+      terminatedSessionIds?: string[];
     }>('ACCESS_GRANT_UPDATED', (event) => {
       if (!previewOpenRef.current) return;
       const p = event.payload;
@@ -138,11 +147,29 @@ export function useReaderViewer({ setMessage, setErrorMessage }: UseReaderViewer
       if (!isRevoked) return;
       const currentDoc = previewDocRef.current;
       if (!currentDoc) return;
+      const currentSid = activeSessionIdRef.current;
       const matchedDoc = Boolean(p?.documentId && p.documentId === currentDoc.documentId);
       const matchedGrant = Boolean(p?.id && p.id === currentDoc.id);
       if (!matchedDoc && !matchedGrant) {
         return;
       }
+
+      // BUG-15: Khi sự kiện thu hồi mang định danh cụ thể (`id`, `revokedGrantIds`, `terminatedSessionIds`), chỉ đóng modal nếu đúng phiên hoặc đúng grant đang mở.
+      const hasExplicitSessionScope = Array.isArray(p.terminatedSessionIds);
+      const hasExplicitGrantScope = Boolean(p.id) || Array.isArray(p.revokedGrantIds);
+      const matchedBySessionId = Boolean(
+        currentSid && hasExplicitSessionScope && p.terminatedSessionIds?.includes(currentSid),
+      );
+      const matchedByExplicitGrantId = Boolean(
+        matchedGrant ||
+        (Array.isArray(p.revokedGrantIds) && p.revokedGrantIds.includes(currentDoc.id)),
+      );
+      if (hasExplicitSessionScope || hasExplicitGrantScope) {
+        if (!matchedBySessionId && !matchedByExplicitGrantId) {
+          return;
+        }
+      }
+
       closePreviewLocally(false);
       setMessage(null);
       setErrorMessage(
@@ -166,18 +193,27 @@ export function useReaderViewer({ setMessage, setErrorMessage }: UseReaderViewer
       if (!isTerminated) return;
       const currentSid = activeSessionIdRef.current;
       const currentDoc = previewDocRef.current;
+      const hasExplicitSessionList =
+        Boolean(p.sessionId) || Boolean(p.id) || Array.isArray(p.terminatedSessionIds);
       const matchedBySession = Boolean(
         currentSid &&
         (p.sessionId === currentSid ||
           p.id === currentSid ||
           (Array.isArray(p.terminatedSessionIds) && p.terminatedSessionIds.includes(currentSid))),
       );
-      const matchedByDocOrGrant = Boolean(
+      const matchedByGrant = Boolean(currentDoc && p.grantId && p.grantId === currentDoc.id);
+      const matchedByDocOnly = Boolean(
+        !hasExplicitSessionList &&
+        !p.grantId &&
         currentDoc &&
-        ((p.documentId && p.documentId === currentDoc.documentId) ||
-          (p.grantId && p.grantId === currentDoc.id)),
+        p.documentId &&
+        p.documentId === currentDoc.documentId,
       );
-      if (!matchedBySession && !matchedByDocOrGrant) return;
+      if (hasExplicitSessionList) {
+        if (!matchedBySession) return;
+      } else if (!matchedByGrant && !matchedByDocOnly) {
+        return;
+      }
       closePreviewLocally(false);
       setMessage(null);
       setErrorMessage(

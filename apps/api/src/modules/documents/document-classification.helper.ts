@@ -83,6 +83,11 @@ export async function executeReclassifyDocument(params: {
   let isLevelIncrease = false;
   let revokedGrantsCount = 0;
   let terminatedSessionsCount = 0;
+  const revokedGrantIds = new Set<string>();
+  const terminatedSessionIds = new Set<string>();
+  const revokedUserIds = new Set<string>();
+  const terminatedSessionUserIds = new Set<string>();
+  const revokedRoleIds = new Set<bigint>();
   const affectedUserIds = new Set<string>([principal.userId.toString(), doc.owner_id.toString()]);
   const affectedRoleIds = new Set<bigint>();
   let usersToInvalidateAfterCommit: bigint[] = [];
@@ -133,10 +138,16 @@ export async function executeReclassifyDocument(params: {
       });
     }
 
+    // BUG-17: Luôn bảo đảm `effective_to > effective_from` thỏa PostgreSQL CHECK 23514 ngay cả khi phân loại lại liên tiếp trong 1ms hoặc lệch đồng hồ máy chủ.
+    const effectiveTransitionAt =
+      current?.effective_from instanceof Date && current.effective_from >= now
+        ? new Date(current.effective_from.getTime() + 1)
+        : now;
+
     if (current) {
       await tx.documentClassificationHistory.update({
         where: { id: current.id },
-        data: { effective_to: now },
+        data: { effective_to: effectiveTransitionAt },
       });
     }
 
@@ -147,7 +158,7 @@ export async function executeReclassifyDocument(params: {
         business_category_id: targetCategory.id,
         reason: input.reason,
         classified_by: principal.userId,
-        effective_from: now,
+        effective_from: effectiveTransitionAt,
         effective_to: null,
       },
     });
@@ -165,6 +176,13 @@ export async function executeReclassifyDocument(params: {
       revokedGrantsCount = cascaded.revokedGrantsCount;
       terminatedSessionsCount = cascaded.terminatedSessionsCount;
       usersToInvalidateAfterCommit = cascaded.affectedUserIdsToInvalidate;
+      for (const gid of cascaded.revokedGrantIds) revokedGrantIds.add(gid);
+      for (const sid of cascaded.terminatedSessionIds) terminatedSessionIds.add(sid);
+      for (const uid of cascaded.revokedUserIds) revokedUserIds.add(uid.toString());
+      for (const uid of cascaded.terminatedSessionUserIds) {
+        terminatedSessionUserIds.add(uid.toString());
+      }
+      for (const rid of cascaded.revokedRoleIds) revokedRoleIds.add(rid);
     }
 
     if (targetLevel.allow_download === false) {
@@ -176,6 +194,13 @@ export async function executeReclassifyDocument(params: {
       );
       revokedGrantsCount += stripped.revokedEmptyGrantsCount;
       terminatedSessionsCount += stripped.terminatedSessionsCount;
+      for (const gid of stripped.revokedGrantIds) revokedGrantIds.add(gid);
+      for (const sid of stripped.terminatedSessionIds) terminatedSessionIds.add(sid);
+      for (const uid of stripped.revokedUserIds) revokedUserIds.add(uid.toString());
+      for (const uid of stripped.terminatedSessionUserIds) {
+        terminatedSessionUserIds.add(uid.toString());
+      }
+      for (const rid of stripped.revokedRoleIds) revokedRoleIds.add(rid);
     }
   });
 
@@ -204,7 +229,8 @@ export async function executeReclassifyDocument(params: {
     context,
   );
 
-  // Thuật toán: Phát sự kiện SSE thời gian thực sau khi giao dịch tái phân loại commit để cập nhật ngay danh sách quyền/tài liệu của Owner và Reader (BUG-099).
+  // Thuật toán: Phát sự kiện SSE định tuyến chính xác sau khi giao dịch tái phân loại commit (BUG-099, BUG-15).
+  // Không phát REVOKED/TERMINATED tràn lan tới chủ sở hữu hoặc người đọc vẫn đủ bậc thẩm tra để tránh đuổi nhầm khỏi modal xem tài liệu.
   if (realtime) {
     if (affectedRoleIds.size > 0 && typeof database.userRole?.findMany === 'function') {
       const holders = await database.userRole
@@ -222,20 +248,48 @@ export async function executeReclassifyDocument(params: {
     }
     const targetUserIds = [...affectedUserIds];
     const hasRoleGrant = affectedRoleIds.size > 0;
+    const revokedGrantIdList = [...revokedGrantIds];
+    const terminatedSessionIdList = [...terminatedSessionIds];
+    const revokedUserIdList = [...revokedUserIds];
+    const terminatedSessionUserIdList = [...terminatedSessionUserIds];
+
     realtime.publish({
       type: 'ACCESS_GRANT_UPDATED',
       targetUserIds,
       ...(hasRoleGrant ? { targetRoles: ['DOCUMENT_READER'] } : {}),
       payload: {
         documentId,
-        status: revokedGrantsCount > 0 ? 'REVOKED' : 'ACTIVE',
-        action: revokedGrantsCount > 0 ? 'REVOKED' : 'UPDATED',
+        status: 'ACTIVE',
+        action: 'UPDATED',
         reason: 'DOCUMENT_RECLASSIFIED',
         classificationLevelCode: targetLevel.code,
         allowDownload: targetLevel.allow_download,
         revokedGrantsCount,
+        revokedGrantIds: revokedGrantIdList,
+        terminatedSessionIds: terminatedSessionIdList,
       },
     });
+    if (
+      revokedGrantIdList.length > 0 &&
+      (revokedUserIdList.length > 0 || revokedRoleIds.size > 0)
+    ) {
+      realtime.publish({
+        type: 'ACCESS_GRANT_UPDATED',
+        ...(revokedUserIdList.length > 0 ? { targetUserIds: revokedUserIdList } : {}),
+        ...(revokedRoleIds.size > 0 ? { targetRoles: ['DOCUMENT_READER'] } : {}),
+        payload: {
+          documentId,
+          status: 'REVOKED',
+          action: 'REVOKED',
+          reason: 'DOCUMENT_RECLASSIFIED',
+          classificationLevelCode: targetLevel.code,
+          allowDownload: targetLevel.allow_download,
+          revokedGrantsCount,
+          revokedGrantIds: revokedGrantIdList,
+          terminatedSessionIds: terminatedSessionIdList,
+        },
+      });
+    }
     realtime.publish({
       type: 'DOCUMENT_UPDATED',
       targetUserIds,
@@ -253,10 +307,13 @@ export async function executeReclassifyDocument(params: {
         type: 'ACCESS_SESSION_UPDATED',
         targetRoles: ['SECURITY_OFFICER'],
         targetDepartmentId: doc.department_id?.toString() ?? null,
-        targetUserIds,
+        ...(terminatedSessionUserIdList.length > 0
+          ? { targetUserIds: terminatedSessionUserIdList }
+          : {}),
         payload: {
           documentId,
           terminatedSessions: terminatedSessionsCount,
+          terminatedSessionIds: terminatedSessionIdList,
           status: 'TERMINATED',
           action: 'TERMINATED',
           reason: 'DOCUMENT_RECLASSIFIED',

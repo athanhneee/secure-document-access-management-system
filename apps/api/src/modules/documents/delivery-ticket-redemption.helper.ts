@@ -147,7 +147,6 @@ export async function reverifyRedeemedTicketState(params: {
     }
   }
 
-  let docDepartmentId: bigint | null = null;
   let docRank: number | null = null;
 
   if (typeof database?.accessSession?.findUnique === 'function') {
@@ -271,7 +270,6 @@ export async function reverifyRedeemedTicketState(params: {
         message: 'Target document is no longer active.',
       });
     }
-    docDepartmentId = doc.department_id ?? null;
     docRank = doc.classification_history?.[0]?.classification_levels?.rank ?? 0;
   }
 
@@ -321,14 +319,12 @@ export async function reverifyRedeemedTicketState(params: {
         message: 'Separation of duties forbids privileged roles from redeeming download tickets.',
       });
     }
+    // BUG-14: Đồng bộ với POST /download-ticket & GET /download (`anyScope: true`); phạm vi xuyên phòng ban đã được kiểm soát chặt bằng access_grants + ABAC PEP bên dưới.
     const canDownload =
       typeof authorization.hasPermission === 'function'
-        ? await authorization.hasPermission(
-            provisionalPrincipal,
-            'DOCUMENT',
-            'DOWNLOAD',
-            docDepartmentId !== null ? { targetDepartmentId: docDepartmentId } : undefined,
-          )
+        ? await authorization.hasPermission(provisionalPrincipal, 'DOCUMENT', 'DOWNLOAD', {
+            anyScope: true,
+          })
         : effectiveGrants.some(
             (g) =>
               g.code === 'DOCUMENT_DOWNLOAD' ||

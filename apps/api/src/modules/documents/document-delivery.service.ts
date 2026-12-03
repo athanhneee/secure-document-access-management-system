@@ -19,6 +19,7 @@ import { DocumentDeliveryAuditService } from './document-delivery-audit.service.
 import { AccessGrantsService } from '../access-grants/access-grants.service.js';
 import type { AuthPrincipal, RequestContext } from '../auth/auth.types.js';
 import { AuthorizationService } from '../rbac/authorization.service.js';
+import { RealtimeEventsService } from '../realtime/realtime-events.service.js';
 import {
   consumeSingleUseDownloadTicket,
   issueShortLivedDownloadTicket,
@@ -50,6 +51,7 @@ export class DocumentDeliveryService {
     @Optional() databaseClient?: PrismaClient,
     @Optional() stateStore?: DistributedStateService,
     @Optional() private readonly authorization?: AuthorizationService,
+    @Optional() private readonly realtime?: RealtimeEventsService,
   ) {
     try {
       this.database = databaseClient ?? getDatabaseClient();
@@ -127,6 +129,7 @@ export class DocumentDeliveryService {
       watermarkEngine: this.watermarkEngine,
       grantsService: this.grantsService,
       audit: this.audit,
+      realtime: this.realtime,
       documentId,
       sessionId,
       principal,

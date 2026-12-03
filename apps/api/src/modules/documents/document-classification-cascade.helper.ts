@@ -10,6 +10,17 @@ type PrismaTransaction = Parameters<
   Parameters<ReturnType<typeof getDatabaseClient>['$transaction']>[0]
 >[0];
 
+export interface CascadeRevocationResult {
+  revokedGrantsCount: number;
+  terminatedSessionsCount: number;
+  affectedUserIdsToInvalidate: bigint[];
+  revokedGrantIds: string[];
+  terminatedSessionIds: string[];
+  revokedUserIds: bigint[];
+  terminatedSessionUserIds: bigint[];
+  revokedRoleIds: bigint[];
+}
+
 /**
  * Algorithm: Cascading Bell-LaPadula Clearance Re-Evaluation on Confidentiality Upgrade
  */
@@ -21,11 +32,7 @@ export async function cascadeRevokeOnRankIncrease(params: {
   actorUserId: bigint;
   now: Date;
   deferCacheInvalidation?: boolean;
-}): Promise<{
-  revokedGrantsCount: number;
-  terminatedSessionsCount: number;
-  affectedUserIdsToInvalidate: bigint[];
-}> {
+}): Promise<CascadeRevocationResult> {
   const {
     tx,
     cache,
@@ -38,6 +45,11 @@ export async function cascadeRevokeOnRankIncrease(params: {
   let revokedGrantsCount = 0;
   let terminatedSessionsCount = 0;
   const affectedUserIdsToInvalidate = new Set<bigint>();
+  const revokedGrantIds: string[] = [];
+  const terminatedSessionIds: string[] = [];
+  const revokedUserIds = new Set<bigint>();
+  const terminatedSessionUserIds = new Set<bigint>();
+  const revokedRoleIds = new Set<bigint>();
 
   const activeGrants = await tx.accessGrant.findMany({
     where: { document_id: documentId, status: 'ACTIVE' },
@@ -79,6 +91,19 @@ export async function cascadeRevokeOnRankIncrease(params: {
           },
         });
         revokedGrantsCount++;
+        revokedGrantIds.push(grant.id);
+        revokedUserIds.add(grant.principal_user_id);
+
+        if (typeof tx.accessSession?.findMany === 'function') {
+          const grantSessions = await tx.accessSession.findMany({
+            where: { access_grant_id: grant.id, status: 'ACTIVE' },
+            select: { id: true, user_id: true },
+          });
+          for (const sess of grantSessions) {
+            if (sess.id) terminatedSessionIds.push(sess.id);
+            if (sess.user_id) terminatedSessionUserIds.add(sess.user_id);
+          }
+        }
 
         const terminatedSessions = await tx.accessSession.updateMany({
           where: { access_grant_id: grant.id, status: 'ACTIVE' },
@@ -90,6 +115,9 @@ export async function cascadeRevokeOnRankIncrease(params: {
           },
         });
         terminatedSessionsCount += terminatedSessions.count;
+        if (terminatedSessions.count > 0) {
+          terminatedSessionUserIds.add(grant.principal_user_id);
+        }
         affectedUserIdsToInvalidate.add(grant.principal_user_id);
         if (!deferCacheInvalidation) {
           await cache.invalidateUser(grant.principal_user_id);
@@ -132,6 +160,8 @@ export async function cascadeRevokeOnRankIncrease(params: {
             },
           });
           terminatedSessionsCount++;
+          if (sess.id) terminatedSessionIds.push(sess.id);
+          terminatedSessionUserIds.add(sess.user_id);
           affectedUserIdsToInvalidate.add(sess.user_id);
           if (!deferCacheInvalidation) {
             await cache.invalidateUser(sess.user_id);
@@ -145,6 +175,11 @@ export async function cascadeRevokeOnRankIncrease(params: {
     revokedGrantsCount,
     terminatedSessionsCount,
     affectedUserIdsToInvalidate: [...affectedUserIdsToInvalidate],
+    revokedGrantIds,
+    terminatedSessionIds,
+    revokedUserIds: [...revokedUserIds],
+    terminatedSessionUserIds: [...terminatedSessionUserIds],
+    revokedRoleIds: [...revokedRoleIds],
   };
 }
 
@@ -160,19 +195,44 @@ export async function stripForbiddenDownloadPermissions(
   documentId: string,
   actorUserId?: bigint,
   now: Date = new Date(),
-): Promise<{ revokedEmptyGrantsCount: number; terminatedSessionsCount: number }> {
+): Promise<{
+  revokedEmptyGrantsCount: number;
+  terminatedSessionsCount: number;
+  revokedGrantIds: string[];
+  terminatedSessionIds: string[];
+  revokedUserIds: bigint[];
+  terminatedSessionUserIds: bigint[];
+  revokedRoleIds: bigint[];
+}> {
   if (
     typeof (tx as { accessGrantPermission?: { deleteMany?: unknown } }).accessGrantPermission
       ?.deleteMany !== 'function'
   ) {
-    return { revokedEmptyGrantsCount: 0, terminatedSessionsCount: 0 };
+    return {
+      revokedEmptyGrantsCount: 0,
+      terminatedSessionsCount: 0,
+      revokedGrantIds: [],
+      terminatedSessionIds: [],
+      revokedUserIds: [],
+      terminatedSessionUserIds: [],
+      revokedRoleIds: [],
+    };
   }
   const remainingActiveGrants = await tx.accessGrant.findMany({
     where: { document_id: documentId, status: 'ACTIVE' },
   });
+  const grantById = new Map(remainingActiveGrants.map((g) => [g.id, g]));
   const grantIds = remainingActiveGrants.map((g) => g.id);
   if (grantIds.length === 0) {
-    return { revokedEmptyGrantsCount: 0, terminatedSessionsCount: 0 };
+    return {
+      revokedEmptyGrantsCount: 0,
+      terminatedSessionsCount: 0,
+      revokedGrantIds: [],
+      terminatedSessionIds: [],
+      revokedUserIds: [],
+      terminatedSessionUserIds: [],
+      revokedRoleIds: [],
+    };
   }
 
   let affectedGrantIds: string[] = [];
@@ -193,6 +253,11 @@ export async function stripForbiddenDownloadPermissions(
 
   let revokedEmptyGrantsCount = 0;
   let terminatedSessionsCount = 0;
+  const revokedGrantIds: string[] = [];
+  const terminatedSessionIds: string[] = [];
+  const revokedUserIds = new Set<bigint>();
+  const terminatedSessionUserIds = new Set<bigint>();
+  const revokedRoleIds = new Set<bigint>();
   if (hasPermFindMany && affectedGrantIds.length > 0) {
     // CONFLICT-RESOLVED: Thu hồi ngay các grant ACTIVE chỉ có quyền DOWNLOAD sau khi bị tước quyền để tránh bản ghi mồ côi 0 quyền.
     const survivingPerms = await tx.accessGrantPermission.findMany({
@@ -202,6 +267,7 @@ export async function stripForbiddenDownloadPermissions(
     const survivingGrantSet = new Set(survivingPerms.map((p) => p.access_grant_id));
     for (const emptyGrantId of affectedGrantIds) {
       if (survivingGrantSet.has(emptyGrantId)) continue;
+      const grantMeta = grantById.get(emptyGrantId);
       if (typeof tx.accessGrant.update === 'function') {
         await tx.accessGrant.update({
           where: { id: emptyGrantId },
@@ -215,6 +281,23 @@ export async function stripForbiddenDownloadPermissions(
           },
         });
         revokedEmptyGrantsCount += 1;
+        revokedGrantIds.push(emptyGrantId);
+        if (grantMeta?.principal_user_id) {
+          revokedUserIds.add(grantMeta.principal_user_id);
+        }
+        if (grantMeta?.principal_type === 'ROLE' && grantMeta.principal_role_id) {
+          revokedRoleIds.add(grantMeta.principal_role_id);
+        }
+      }
+      if (typeof tx.accessSession?.findMany === 'function') {
+        const emptySessions = await tx.accessSession.findMany({
+          where: { access_grant_id: emptyGrantId, status: 'ACTIVE' },
+          select: { id: true, user_id: true },
+        });
+        for (const sess of emptySessions) {
+          if (sess.id) terminatedSessionIds.push(sess.id);
+          if (sess.user_id) terminatedSessionUserIds.add(sess.user_id);
+        }
       }
       if (typeof tx.accessSession?.updateMany === 'function') {
         const terminated = await tx.accessSession.updateMany({
@@ -230,5 +313,13 @@ export async function stripForbiddenDownloadPermissions(
     }
   }
 
-  return { revokedEmptyGrantsCount, terminatedSessionsCount };
+  return {
+    revokedEmptyGrantsCount,
+    terminatedSessionsCount,
+    revokedGrantIds,
+    terminatedSessionIds,
+    revokedUserIds: [...revokedUserIds],
+    terminatedSessionUserIds: [...terminatedSessionUserIds],
+    revokedRoleIds: [...revokedRoleIds],
+  };
 }

@@ -68,14 +68,21 @@ export function useOwnerDelivery({ setMessage, setErrorMessage }: UseOwnerDelive
     previewOpenRef.current = previewOpen;
   }, [previewOpen]);
 
+  // BUG-16: Kết thúc phiên đọc sạch sẽ cả khi đóng tab / tải lại trang (`pagehide`) lẫn unmount, có khóa chống gửi trùng.
   useEffect(() => {
+    const flushActiveSession = () => {
+      const sid = activeSessionIdRef.current;
+      if (!sid) return;
+      activeSessionIdRef.current = null;
+      endAccessSessionFireAndForget(sid);
+    };
+
+    window.addEventListener('pagehide', flushActiveSession);
     return () => {
+      window.removeEventListener('pagehide', flushActiveSession);
       previewAbortRef.current?.abort();
       previewAbortRef.current = null;
-      if (activeSessionIdRef.current) {
-        endAccessSessionFireAndForget(activeSessionIdRef.current);
-        activeSessionIdRef.current = null;
-      }
+      flushActiveSession();
     };
   }, []);
 
@@ -127,14 +134,17 @@ export function useOwnerDelivery({ setMessage, setErrorMessage }: UseOwnerDelive
       if (!isTerminated) return;
       const currentSid = activeSessionIdRef.current;
       const currentDoc = previewDocRef.current;
+      const hasExplicitSessionScope =
+        Boolean(p.sessionId) || Boolean(p.id) || Array.isArray(p.terminatedSessionIds);
       const matchedBySession = Boolean(
         currentSid &&
         (p.sessionId === currentSid ||
           p.id === currentSid ||
           (Array.isArray(p.terminatedSessionIds) && p.terminatedSessionIds.includes(currentSid))),
       );
+      // BUG-15: Khi có danh sách `terminatedSessionIds` / `sessionId` tường minh (VD: ngắt phiên người đọc khác khi tái phân loại/thu hồi), không bao giờ đóng nhầm phiên của Owner.
       const matchedByDoc = Boolean(
-        currentDoc && !p.sessionId && !p.id && p.documentId && p.documentId === currentDoc.id,
+        !hasExplicitSessionScope && currentDoc && p.documentId && p.documentId === currentDoc.id,
       );
       if (!matchedBySession && !matchedByDoc) return;
       closePreviewLocally(false);

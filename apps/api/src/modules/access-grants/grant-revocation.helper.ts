@@ -108,6 +108,7 @@ export async function executeRevokeGrantWorkflow(
   let terminatedSessionCount = 0;
   let didTransitionToRevoked = false;
   const affectedUserIds = new Set<bigint>();
+  const terminatedSessionUserIds = new Set<bigint>();
   const terminatedSessionIds: string[] = [];
 
   // CONFLICT-RESOLVED: Bọc thu hồi bằng withSerializableTransaction và kiểm tra lại expectedVersion sau FOR UPDATE (MED-02)
@@ -116,6 +117,7 @@ export async function executeRevokeGrantWorkflow(
       terminatedSessionCount = 0;
       didTransitionToRevoked = false;
       affectedUserIds.clear();
+      terminatedSessionUserIds.clear();
       terminatedSessionIds.length = 0;
 
       await tx.$executeRawUnsafe(
@@ -163,6 +165,7 @@ export async function executeRevokeGrantWorkflow(
 
       for (const session of activeSessions) {
         affectedUserIds.add(session.user_id);
+        terminatedSessionUserIds.add(session.user_id);
         terminatedSessionIds.push(session.id);
       }
 
@@ -283,6 +286,8 @@ export async function executeRevokeGrantWorkflow(
       ...(grant.principal_type === 'ROLE' ? { targetRoles: ['DOCUMENT_READER'] } : {}),
       payload: {
         id: grantId,
+        revokedGrantIds: [grantId],
+        principalType: grant.principal_type,
         documentId: grant.document_id,
         status: 'REVOKED',
         action: 'REVOKED',
@@ -290,8 +295,8 @@ export async function executeRevokeGrantWorkflow(
       },
     });
     if (terminatedSessionCount > 0) {
-      // CONFLICT-RESOLVED: Phát sự kiện ngắt phiên tới cả SOC lẫn người dùng có phiên bị chấm dứt để đóng ngay hộp thoại xem tài liệu (V-05).
-      const affectedSessionUserIds = [...affectedUserIds].map((id) => id.toString());
+      // BUG-15: Chỉ gửi ACCESS_SESSION_UPDATED (TERMINATED) tới đúng chủ sở hữu phiên bị chấm dứt + SOC (không gửi tràn lan tới toàn bộ role holders đang xem bằng grant khác).
+      const affectedSessionUserIds = [...terminatedSessionUserIds].map((id) => id.toString());
       realtime.publish({
         type: 'ACCESS_SESSION_UPDATED',
         targetRoles: ['SECURITY_OFFICER'],

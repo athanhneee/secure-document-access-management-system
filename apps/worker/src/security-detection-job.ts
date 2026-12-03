@@ -40,11 +40,66 @@ export async function runDetectionCycle(options?: {
   }
 
   if (alertsCreated > 0) {
-    void publishWorkerRealtimeEvent({
-      type: 'SECURITY_ALERT_UPDATED',
-      targetRoles: ['SECURITY_OFFICER'],
-      payload: { alertsCreated, action: 'DETECTION_CYCLE_CREATED' },
-    });
+    // BUG-18: Gắn `targetDepartmentId` theo phòng ban của người dùng/tài liệu liên quan để SOC phân phòng ban nhận được SSE thời gian thực.
+    const departmentIds = new Set<string>();
+    let hasGlobalSystemAlert = false;
+    if (typeof database.securityAlert?.findMany === 'function') {
+      const recentAlerts = await database.securityAlert
+        .findMany({
+          where: { detected_at: { gte: now }, status: 'OPEN' },
+          select: {
+            alert_type: true,
+            detected_user_id: true,
+            document_id: true,
+            documents: { select: { department_id: true } },
+            users_security_alerts_detected_user_idTousers: { select: { department_id: true } },
+          },
+          take: Math.max(alertsCreated * 2, 20),
+        })
+        .catch(() => []);
+      for (const item of recentAlerts) {
+        const userDept =
+          item.users_security_alerts_detected_user_idTousers?.department_id?.toString();
+        const docDept = item.documents?.department_id?.toString();
+        if (userDept) departmentIds.add(userDept);
+        if (docDept) departmentIds.add(docDept);
+        if (!userDept && !docDept) {
+          hasGlobalSystemAlert = true;
+        }
+      }
+    }
+
+    if (departmentIds.size > 0) {
+      for (const deptId of departmentIds) {
+        void publishWorkerRealtimeEvent({
+          type: 'SECURITY_ALERT_UPDATED',
+          targetRoles: ['SECURITY_OFFICER'],
+          targetDepartmentId: deptId,
+          payload: { alertsCreated, action: 'DETECTION_CYCLE_CREATED' },
+        });
+      }
+      if (hasGlobalSystemAlert) {
+        void publishWorkerRealtimeEvent({
+          type: 'SECURITY_ALERT_UPDATED',
+          targetRoles: ['SECURITY_OFFICER'],
+          payload: {
+            alertsCreated,
+            action: 'DETECTION_CYCLE_CREATED',
+            isSystemGlobal: true,
+          },
+        });
+      }
+    } else {
+      void publishWorkerRealtimeEvent({
+        type: 'SECURITY_ALERT_UPDATED',
+        targetRoles: ['SECURITY_OFFICER'],
+        payload: {
+          alertsCreated,
+          action: 'DETECTION_CYCLE_CREATED',
+          ...(hasGlobalSystemAlert ? { isSystemGlobal: true } : {}),
+        },
+      });
+    }
   }
 
   return { alertsCreated, rulesEvaluated };

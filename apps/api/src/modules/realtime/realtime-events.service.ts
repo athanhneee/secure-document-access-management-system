@@ -331,6 +331,18 @@ export class RealtimeEventsService implements OnModuleDestroy {
 
     const isDeptScopedEvent =
       SOC_DEPARTMENT_SCOPED_EVENTS.has(envelope.type) || envelope.targetDepartmentId !== undefined;
+    const rawAlertType =
+      typeof envelope.payload?.['alertType'] === 'string'
+        ? envelope.payload['alertType'].trim().toUpperCase()
+        : '';
+    // BUG-18: Cảnh báo an ninh cấp hệ thống không gắn riêng user/document (`NETWORK_DLP_VIOLATION`, `AUDIT_INTEGRITY_COMPROMISED`)
+    // vẫn được gửi tới SOC phân phòng ban đang giữ quyền xem hợp lệ (`scopedDepts.size > 0`).
+    const isGlobalSystemAlertEvent =
+      envelope.type === 'SECURITY_ALERT_UPDATED' &&
+      !envelope.targetDepartmentId &&
+      (envelope.payload?.['isSystemGlobal'] === true ||
+        rawAlertType === 'NETWORK_DLP_VIOLATION' ||
+        rawAlertType === 'AUDIT_INTEGRITY_COMPROMISED');
 
     for (const client of this.clients.values()) {
       if (client.expiresAtMs !== undefined && nowMs >= client.expiresAtMs) {
@@ -355,7 +367,11 @@ export class RealtimeEventsService implements OnModuleDestroy {
           ? client.allowedDeptIdsByEvent.get(envelope.type)
           : client.allowedDeptIds;
         if (scopedDepts !== undefined && scopedDepts !== null) {
-          if (!envelope.targetDepartmentId || !scopedDepts.has(envelope.targetDepartmentId)) {
+          const allowSystemGlobal = isGlobalSystemAlertEvent && scopedDepts.size > 0;
+          if (
+            !allowSystemGlobal &&
+            (!envelope.targetDepartmentId || !scopedDepts.has(envelope.targetDepartmentId))
+          ) {
             continue;
           }
         }

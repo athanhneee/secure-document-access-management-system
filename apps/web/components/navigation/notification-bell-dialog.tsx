@@ -7,12 +7,16 @@
  *   - Sử dụng hàm cập nhật thuần (`pure functional updater`) khôi phục đúng `item.id` hoặc tập `changedIds` khi lỗi mạng, bảo toàn tuyệt đối các thao tác đọc song song, trang "Tải thêm" và thông báo SSE mới đến.
  *   - Đồng bộ bộ đệm RAM và `sessionStorage` trong `useEffect` bên ngoài hàm cập nhật trạng thái thuần.
  */
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { AlertCircle, ArrowUpRight, Bell, Check, CheckCheck, RefreshCw } from 'lucide-react';
 import { apiClient, ApiError } from '@/lib/api-client';
 import { useAuth, type RoleType } from '@/lib/auth-context';
-import { subscribeRealtimeEvent } from '@/lib/realtime-events';
+import {
+  isRealtimeStreamConnected,
+  subscribeRealtimeConnectionStatus,
+  subscribeRealtimeEvent,
+} from '@/lib/realtime-events';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { InteractiveHoverButton } from '@/components/ui/interactive-hover-button';
@@ -58,6 +62,7 @@ export function resolveNotificationHref(
     canAccessReader: canAccessPortal('DOCUMENT_READER'),
     canAccessSecurity: canAccessPortal('SECURITY_OFFICER'),
     canAccessAuditor: canAccessPortal('AUDITOR'),
+    canAccessAdmin: canAccessPortal('SYSTEM_ADMIN'),
     hasPermission,
   });
 }
@@ -145,8 +150,10 @@ function NotificationBellDialogInner({ userId }: { userId: string }) {
     [],
   );
 
+  const prevSseConnectedRef = useRef(isRealtimeStreamConnected());
+
+  // BUG-19: Luôn đồng bộ nền `GET /notifications` khi mount (ngay cả khi đã có cache sessionStorage để chấm đỏ luôn phản ánh đúng thực tế sau F5).
   useEffect(() => {
-    if (hasCachedNotificationInbox(userId)) return;
     let cancelled = false;
     apiClient<NotificationListResponse | InAppNotificationItem[]>(
       `/notifications?page=1&pageSize=${NOTIFICATION_PAGE_SIZE}`,
@@ -169,6 +176,17 @@ function NotificationBellDialogInner({ userId }: { userId: string }) {
       cancelled = true;
     };
   }, [userId]);
+
+  // BUG-19: Tự động đồng bộ lại hộp thư thông báo khi kết nối SSE hồi phục sau mất mạng.
+  useEffect(() => {
+    return subscribeRealtimeConnectionStatus((connected) => {
+      const wasConnected = prevSseConnectedRef.current;
+      prevSseConnectedRef.current = connected;
+      if (connected && !wasConnected) {
+        void fetchNotifications({ silent: true, targetPage: 1, append: false });
+      }
+    });
+  }, [fetchNotifications]);
 
   useEffect(() => {
     return subscribeRealtimeEvent<Partial<InAppNotificationItem> & { id?: string }>(

@@ -71,6 +71,7 @@ export async function persistNetworkDlpSecurityAlert(
         mode: modeTag,
         status: 'OPEN',
         action: 'CREATED',
+        isSystemGlobal: true,
       },
     });
   } catch (err) {

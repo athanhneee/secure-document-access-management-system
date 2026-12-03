@@ -40,15 +40,34 @@ export async function resolveAlertDepartmentScope(
   return [...new Map([...viewScope, ...manageScope].map((id) => [id.toString(), id])).values()];
 }
 
+const SYSTEM_WIDE_UNATTRIBUTED_ALERT_TYPES = [
+  'NETWORK_DLP_VIOLATION',
+  'AUDIT_INTEGRITY_COMPROMISED',
+] as const;
+
 /**
- * Thuật toán: Giao điều kiện lọc cảnh báo với phạm vi phòng ban của người dùng bị phát hiện hoặc tài liệu liên quan.
+ * Thuật toán: Giao điều kiện lọc cảnh báo với phạm vi phòng ban của người dùng bị phát hiện hoặc tài liệu liên quan,
+ * đồng thời cho phép SOC có phạm vi hợp lệ (`allowedDepartmentIds.length > 0`) quan sát cảnh báo toàn cục cấp hệ thống
+ * (`NETWORK_DLP_VIOLATION`, `AUDIT_INTEGRITY_COMPROMISED`) khi `detected_user_id IS NULL AND document_id IS NULL` (BUG-18).
  */
 export function applyAlertScopeToWhere(
   baseWhere: Prisma.SecurityAlertWhereInput,
   allowedDepartmentIds: bigint[] | null,
 ): Prisma.SecurityAlertWhereInput {
   if (allowedDepartmentIds === null) return baseWhere;
-  // CONFLICT-RESOLVED: Giới hạn danh sách và chi tiết cảnh báo theo bao đóng phòng ban được cấp quyền (HIGH-13)
+  const globalSystemAlertsBranch: Prisma.SecurityAlertWhereInput[] =
+    allowedDepartmentIds.length > 0
+      ? [
+          {
+            AND: [
+              { detected_user_id: null },
+              { document_id: null },
+              { alert_type: { in: [...SYSTEM_WIDE_UNATTRIBUTED_ALERT_TYPES] } },
+            ],
+          },
+        ]
+      : [];
+  // CONFLICT-RESOLVED: Giới hạn danh sách và chi tiết cảnh báo theo bao đóng phòng ban được cấp quyền (HIGH-13, BUG-18)
   return {
     AND: [
       baseWhere,
@@ -60,6 +79,7 @@ export function applyAlertScopeToWhere(
             },
           },
           { documents: { department_id: { in: allowedDepartmentIds } } },
+          ...globalSystemAlertsBranch,
         ],
       },
     ],

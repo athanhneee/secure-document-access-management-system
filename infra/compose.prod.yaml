@@ -74,6 +74,7 @@ services:
       SMTP_FROM: ${SMTP_FROM:-no-reply@sda.internal}
       EXPORT_STORAGE_DIR: /var/lib/sda/exports
       EXPORT_EXECUTION_MODE: worker
+      WORKER_HEALTH_URL: ${WORKER_HEALTH_URL:-http://worker:9102/health}
       METRICS_SCRAPE_TOKEN: ${METRICS_SCRAPE_TOKEN:-}
       GOTENBERG_URL: http://gotenberg:3000
       GOTENBERG_ENABLED: ${GOTENBERG_ENABLED:-true}

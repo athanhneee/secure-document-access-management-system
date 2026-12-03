@@ -155,12 +155,12 @@ async function resolveSseSessionMetadata(
           for (const p of perms) {
             if (p.resource_type === 'SECURITY_ALERT') {
               grantSocEventScope('SECURITY_ALERT_UPDATED', a.scope_department_id);
+              // BUG-18: Quyền xem/quản trị quy tắc phát hiện SOC thuộc tài nguyên `SECURITY_ALERT` (không tồn tại resource_type `DETECTION_RULE` trong RBAC).
+              grantSocEventScope('DETECTION_RULE_UPDATED', a.scope_department_id);
             } else if (p.resource_type === 'INCIDENT_REPORT') {
               grantSocEventScope('INCIDENT_REPORT_UPDATED', a.scope_department_id);
             } else if (p.resource_type === 'ACCESS_SESSION') {
               grantSocEventScope('ACCESS_SESSION_UPDATED', a.scope_department_id);
-            } else if (p.resource_type === 'DETECTION_RULE') {
-              grantSocEventScope('DETECTION_RULE_UPDATED', a.scope_department_id);
             }
           }
         }

@@ -14,6 +14,7 @@ export interface NotificationPortalCapabilities {
   canAccessReader: boolean;
   canAccessSecurity?: boolean | undefined;
   canAccessAuditor?: boolean | undefined;
+  canAccessAdmin?: boolean | undefined;
   hasPermission?: ((permission: string) => boolean) | undefined;
 }
 
@@ -102,6 +103,16 @@ export function resolveNotificationHref(
   const canOpenAuditorExports =
     Boolean(capabilities.canAccessAuditor) &&
     hasAnyTabPerm(['AUDIT_LOG:EXPORT', 'SYSTEM_REPORT:EXPORT']);
+  const canOpenAuditorAlerts =
+    Boolean(capabilities.canAccessAuditor) && hasAnyTabPerm(['SECURITY_ALERT:VIEW']);
+  const canOpenAdminHealth =
+    Boolean(capabilities.canAccessAdmin) && hasAnyTabPerm(['SYSTEM_HEALTH:VIEW']);
+  const canOpenAdminUsers = Boolean(capabilities.canAccessAdmin) && hasAnyTabPerm(['USER:MANAGE']);
+  const adminIncidentFallbackHref = canOpenAdminHealth
+    ? '/admin?tab=health'
+    : canOpenAdminUsers
+      ? '/admin?tab=users'
+      : null;
 
   if (OWNER_REQUEST_TYPES.has(notifType)) {
     return canOpenOwnerRequests ? '/owner?tab=requests' : null;
@@ -111,10 +122,14 @@ export function resolveNotificationHref(
   }
   if (INCIDENT_NOTIFICATION_TYPES.has(notifType)) {
     if (canOpenSecurityIncidents) return '/security?tab=incidents';
-    return canOpenOwnerHistory ? '/owner?tab=history' : null;
+    if (canOpenAuditorAlerts) return '/auditor?tab=security-alerts';
+    if (canOpenOwnerHistory) return '/owner?tab=history';
+    return adminIncidentFallbackHref;
   }
   if (SECURITY_ALERT_TYPES.has(notifType)) {
-    return canOpenSecurityAlerts ? '/security?tab=alerts' : null;
+    if (canOpenSecurityAlerts) return '/security?tab=alerts';
+    if (canOpenAuditorAlerts) return '/auditor?tab=security-alerts';
+    return null;
   }
   if (AUDITOR_EXPORT_TYPES.has(notifType)) {
     return canOpenAuditorExports ? '/auditor?tab=exports' : null;
@@ -151,10 +166,14 @@ export function resolveNotificationHref(
   }
   if (objType === 'INCIDENT_REPORT') {
     if (canOpenSecurityIncidents) return '/security?tab=incidents';
-    return canOpenOwnerHistory ? '/owner?tab=history' : null;
+    if (canOpenAuditorAlerts) return '/auditor?tab=security-alerts';
+    if (canOpenOwnerHistory) return '/owner?tab=history';
+    return adminIncidentFallbackHref;
   }
   if (objType === 'SECURITY_ALERT') {
-    return canOpenSecurityAlerts ? '/security?tab=alerts' : null;
+    if (canOpenSecurityAlerts) return '/security?tab=alerts';
+    if (canOpenAuditorAlerts) return '/auditor?tab=security-alerts';
+    return null;
   }
   if (objType === 'ASYNC_EXPORT_JOB' || objType === 'EXPORT_JOB') {
     return canOpenAuditorExports ? '/auditor?tab=exports' : null;

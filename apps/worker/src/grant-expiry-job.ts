@@ -71,16 +71,20 @@ export async function runGrantExpiryBatch(
 
       const docIds = [...new Set(expiring.map((r) => r.document_id))];
       const ownerByDocId = new Map<string, string>();
+      const deptByDocId = new Map<string, string>();
       if (typeof tx.document?.findMany === 'function') {
         const docs = await tx.document
           .findMany({
             where: { id: { in: docIds } },
-            select: { id: true, owner_id: true },
+            select: { id: true, owner_id: true, department_id: true },
           })
           .catch(() => []);
         for (const doc of docs) {
           if (doc.owner_id !== null && doc.owner_id !== undefined) {
             ownerByDocId.set(doc.id, doc.owner_id.toString());
+          }
+          if (doc.department_id !== null && doc.department_id !== undefined) {
+            deptByDocId.set(doc.id, doc.department_id.toString());
           }
         }
       }
@@ -211,9 +215,11 @@ export async function runGrantExpiryBatch(
 
       for (const session of activeSessions) {
         const parentGrant = expiring.find((g) => g.id === session.access_grant_id);
+        const docDeptId = parentGrant ? (deptByDocId.get(parentGrant.document_id) ?? null) : null;
         realtimeEvents.push({
           type: 'ACCESS_SESSION_UPDATED',
           targetRoles: ['SECURITY_OFFICER'],
+          targetDepartmentId: docDeptId,
           targetUserIds: [session.user_id.toString()],
           payload: {
             id: session.id,

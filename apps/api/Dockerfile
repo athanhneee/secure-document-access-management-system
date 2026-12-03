@@ -39,8 +39,9 @@ RUN pnpm --filter @sda/api build
 RUN pnpm --filter @sda/api --prod deploy --legacy --ignore-scripts /prod/api && \
     rm -rf /prod/api/dist && cp -R /app/apps/api/dist /prod/api/dist && \
     if [ -d /prod/api/node_modules/@sda/contracts ]; then \
-      rm -rf /prod/api/node_modules/@sda/contracts/dist /prod/api/node_modules/@sda/contracts/src /prod/api/node_modules/@sda/contracts/test && \
-      cp -R /app/packages/contracts/dist /prod/api/node_modules/@sda/contracts/dist; \
+      rm -rf /prod/api/node_modules/@sda/contracts/dist /prod/api/node_modules/@sda/contracts/src /prod/api/node_modules/@sda/contracts/test /prod/api/node_modules/@sda/contracts/assets && \
+      cp -R /app/packages/contracts/dist /prod/api/node_modules/@sda/contracts/dist && \
+      if [ -d /app/packages/contracts/assets ]; then cp -R /app/packages/contracts/assets /prod/api/node_modules/@sda/contracts/assets; fi; \
     fi && \
     if [ -d /prod/api/node_modules/@sda/security ]; then \
       rm -rf /prod/api/node_modules/@sda/security/dist /prod/api/node_modules/@sda/security/src /prod/api/node_modules/@sda/security/test && \

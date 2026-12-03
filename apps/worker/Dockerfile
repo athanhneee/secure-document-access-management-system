@@ -39,8 +39,9 @@ RUN pnpm --filter @sda/worker build
 RUN pnpm --filter @sda/worker --prod deploy --legacy --ignore-scripts /prod/worker && \
     rm -rf /prod/worker/dist && cp -R /app/apps/worker/dist /prod/worker/dist && \
     if [ -d /prod/worker/node_modules/@sda/contracts ]; then \
-      rm -rf /prod/worker/node_modules/@sda/contracts/dist /prod/worker/node_modules/@sda/contracts/src /prod/worker/node_modules/@sda/contracts/test && \
-      cp -R /app/packages/contracts/dist /prod/worker/node_modules/@sda/contracts/dist; \
+      rm -rf /prod/worker/node_modules/@sda/contracts/dist /prod/worker/node_modules/@sda/contracts/src /prod/worker/node_modules/@sda/contracts/test /prod/worker/node_modules/@sda/contracts/assets && \
+      cp -R /app/packages/contracts/dist /prod/worker/node_modules/@sda/contracts/dist && \
+      if [ -d /app/packages/contracts/assets ]; then cp -R /app/packages/contracts/assets /prod/worker/node_modules/@sda/contracts/assets; fi; \
     fi && \
     if [ -d /prod/worker/node_modules/@sda/security ]; then \
       rm -rf /prod/worker/node_modules/@sda/security/dist /prod/worker/node_modules/@sda/security/src /prod/worker/node_modules/@sda/security/test && \

@@ -75,6 +75,8 @@ jobs:
           context: .
           file: ${{ matrix.dockerfile }}
           push: false
+          build-args: |
+            APK_CACHE_BUST=${{ github.run_id }}-${{ github.run_attempt }}
           tags: ${{ steps.image_name.outputs.name }}:scan-${{ github.sha }}
           labels: ${{ steps.meta.outputs.labels }}
           outputs: type=docker,dest=/tmp/${{ matrix.service }}.tar

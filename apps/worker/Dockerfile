@@ -63,8 +63,10 @@ FROM node:24.14.1-alpine3.23 AS runner
 
 WORKDIR /app
 
-# Upgrade Alpine packages (libcrypto3/libssl3) and strip npm/corepack/yarn from runtime image
-RUN apk upgrade --no-cache && \
+# Upgrade Alpine packages (busybox/libcrypto3/libssl3) and strip npm/corepack/yarn from runtime image
+ARG APK_CACHE_BUST=1
+RUN : "${APK_CACHE_BUST}" && \
+    apk upgrade --no-cache --available && \
     apk add --no-cache dumb-init && \
     rm -rf /usr/local/lib/node_modules /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /usr/local/bin/yarn /usr/local/bin/yarnpkg /opt/yarn* && \
     addgroup -g 10001 -S appgroup && \

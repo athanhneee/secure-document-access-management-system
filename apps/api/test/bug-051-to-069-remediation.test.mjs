@@ -682,7 +682,10 @@ test('BUG-054 — PEP performs read-only owner check before ABAC deny (zero DB w
   assert.ok(staleUpdates[0].data.revoked_at instanceof Date);
   assert.ok(typeof staleUpdates[0].data.revoke_reason === 'string');
   assert.equal(createdGrantData.source, 'SYSTEM');
-  assert.equal(createdGrantData.valid_until.getTime(), retentionCutoff.getTime());
+  assert.equal(
+    createdGrantData.valid_until.getTime(),
+    new Date('2026-12-01T23:59:59.999Z').getTime(),
+  );
   assert.equal(createdGrantData.access_grant_permissions.createMany.skipDuplicates, true);
 });
 
@@ -751,6 +754,8 @@ test('BUG-055 — Watermark rendering preserves recipient prefix & full 48-hex t
 test('BUG-056 — Retention scan isolates HTTP callers strictly to own ACTIVE/ARCHIVED docs within clearance and avoids audit spam on repeated runs', async () => {
   const auditEvents = [];
   const storedNotifs = [];
+  const storedAlerts = [];
+  const upcomingRetention = new Date(Date.now() + 5 * 86_400_000);
   const mockDb = {
     document: {
       findMany: async () => [
@@ -761,7 +766,7 @@ test('BUG-056 — Retention scan isolates HTTP callers strictly to own ACTIVE/AR
           status: 'ACTIVE',
           owner_id: 10n,
           department_id: 1n,
-          retention_until: new Date('2026-12-01T00:00:00Z'),
+          retention_until: upcomingRetention,
           classification_history: [{ classification_levels: { rank: 1 } }],
         },
         {
@@ -771,7 +776,7 @@ test('BUG-056 — Retention scan isolates HTTP callers strictly to own ACTIVE/AR
           status: 'ACTIVE',
           owner_id: 99n,
           department_id: 1n,
-          retention_until: new Date('2026-12-01T00:00:00Z'),
+          retention_until: upcomingRetention,
           classification_history: [{ classification_levels: { rank: 1 } }],
         },
         {
@@ -781,7 +786,7 @@ test('BUG-056 — Retention scan isolates HTTP callers strictly to own ACTIVE/AR
           status: 'ACTIVE',
           owner_id: 10n,
           department_id: 1n,
-          retention_until: new Date('2026-12-01T00:00:00Z'),
+          retention_until: upcomingRetention,
           classification_history: [{ classification_levels: { rank: 4 } }],
         },
         {
@@ -791,7 +796,7 @@ test('BUG-056 — Retention scan isolates HTTP callers strictly to own ACTIVE/AR
           status: 'DRAFT',
           owner_id: 10n,
           department_id: 1n,
-          retention_until: new Date('2026-12-01T00:00:00Z'),
+          retention_until: upcomingRetention,
           classification_history: [{ classification_levels: { rank: 1 } }],
         },
       ],
@@ -809,7 +814,13 @@ test('BUG-056 — Retention scan isolates HTTP callers strictly to own ACTIVE/AR
         return { count: data.length };
       },
     },
-    securityAlert: { findMany: async () => [], createMany: async () => ({ count: 0 }) },
+    securityAlert: {
+      findMany: async () => storedAlerts,
+      createMany: async ({ data }) => {
+        storedAlerts.push(...data);
+        return { count: data.length };
+      },
+    },
   };
 
   const caller = { userId: 10n, username: 'owner10', roles: ['DOCUMENT_OWNER'], mfa: true };

@@ -242,7 +242,7 @@ test('[BUG-014] Worker queryExportDataset aligns 100% with API (departmentId, UU
   assert.equal(healthQuery.where.status, 'HEALTHY');
   assert.equal(healthRows.length, 1);
   assert.equal(healthRows[0].service_name, 'api');
-  const jsonArtifact = formatExportPayload('SYSTEM_REPORT', 'JSON', healthRows);
+  const jsonArtifact = await formatExportPayload('SYSTEM_REPORT', 'JSON', healthRows);
   const parsed = JSON.parse(jsonArtifact.buffer.toString('utf8'));
   assert.equal(parsed.exportType, 'SYSTEM_REPORT');
   assert.equal(parsed.rowCount, 1);

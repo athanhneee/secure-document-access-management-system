@@ -53,15 +53,17 @@ export function AdminWorkspace() {
 }
 
 function AdminWorkspaceContent() {
-  const { user, hasPermission } = useAuth();
+  const { user, hasPermission, hasGlobalPermission } = useAuth();
   const canManageUsers = hasPermission('USER:MANAGE');
   const canManageDepartments = hasPermission('DEPARTMENT:MANAGE');
-  const canManageRoles = hasPermission('ROLE:MANAGE');
-  const canManagePolicies = hasPermission('POLICY:MANAGE');
-  const canManageAttributes = hasPermission('ATTRIBUTE:MANAGE');
-  const canSimulatePolicy = hasPermission('POLICY:SIMULATE');
+  const hasGlobalDepartmentManage = hasGlobalPermission('DEPARTMENT:MANAGE');
+  // BUG-20: Các tab cấu hình toàn hệ thống (`ROLE`, `POLICY`, `ATTRIBUTE`, `POLICY:SIMULATE`, `WATERMARK_CONFIG`) yêu cầu quyền toàn cục (`scope_department_id IS NULL`) khớp Backend `global: true`.
+  const canManageRoles = hasGlobalPermission('ROLE:MANAGE');
+  const canManagePolicies = hasGlobalPermission('POLICY:MANAGE');
+  const canManageAttributes = hasGlobalPermission('ATTRIBUTE:MANAGE');
+  const canSimulatePolicy = hasGlobalPermission('POLICY:SIMULATE');
   const canManageAbac = canManagePolicies || canManageAttributes || canSimulatePolicy;
-  const canManageWatermark = hasPermission('WATERMARK_CONFIG:MANAGE');
+  const canManageWatermark = hasGlobalPermission('WATERMARK_CONFIG:MANAGE');
   const canManageHealth = hasPermission('SYSTEM_HEALTH:MANAGE');
   const canViewHealth = hasPermission('SYSTEM_HEALTH:VIEW') || canManageHealth;
 
@@ -236,7 +238,7 @@ function AdminWorkspaceContent() {
                   <Users size={16} strokeWidth={1.75} aria-hidden="true" />
                   <span>
                     {data.loadedTabs.users
-                      ? `Tài khoản (${data.usersTotal ?? data.users.length})`
+                      ? `Tài khoản (${data.usersFacets?.totalVisible ?? data.usersTotal ?? data.users.length})`
                       : 'Tài khoản'}
                   </span>
                 </TabsTrigger>
@@ -290,6 +292,7 @@ function AdminWorkspaceContent() {
                   usersPage={data.usersPage}
                   usersTotalPages={data.usersTotalPages}
                   usersTotal={data.usersTotal}
+                  usersFacets={data.usersFacets}
                   usersTruncated={data.usersTruncated}
                   isLoadingUsers={data.isLoadingUsers}
                   onUsersPageChange={data.setUsersPage}
@@ -399,6 +402,7 @@ function AdminWorkspaceContent() {
           modals={modals}
           currentUserId={user?.id}
           hasGlobalUserManage={user?.hasGlobalUserManage}
+          hasGlobalDepartmentManage={hasGlobalDepartmentManage}
           userManageDepartmentIds={user?.userManageDepartmentIds}
           departments={data.departments}
           clearanceOptions={data.clearanceOptions}

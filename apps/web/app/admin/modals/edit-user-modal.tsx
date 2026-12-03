@@ -19,6 +19,7 @@ interface EditUserModalProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   user: UserRow | null;
+  currentUserId?: string | undefined;
   departments: DepartmentRow[];
   clearanceOptions: ClearanceOptionRow[];
   onClearError: () => void;
@@ -34,6 +35,7 @@ export function EditUserModal({
   open,
   onOpenChange,
   user,
+  currentUserId,
   departments,
   clearanceOptions,
   onClearError,
@@ -64,6 +66,7 @@ export function EditUserModal({
           <EditUserForm
             key={`${user.id}-${user.version}-${user.clearanceOptionId ?? 'none'}`}
             user={user}
+            isSelf={Boolean(currentUserId && user.id === currentUserId)}
             departments={departments}
             clearanceOptions={clearanceOptions}
             onSubmittingChange={setIsSubmitting}
@@ -80,6 +83,7 @@ export function EditUserModal({
 
 interface EditUserFormProps {
   user: UserRow;
+  isSelf: boolean;
   departments: DepartmentRow[];
   clearanceOptions: ClearanceOptionRow[];
   onSubmittingChange: (submitting: boolean) => void;
@@ -91,6 +95,7 @@ interface EditUserFormProps {
 
 function EditUserForm({
   user,
+  isSelf,
   departments,
   clearanceOptions,
   onSubmittingChange,
@@ -99,13 +104,14 @@ function EditUserForm({
   onSuccess,
   onError,
 }: EditUserFormProps) {
+  const initialClearanceOptionId = user.clearanceOptionId ? String(user.clearanceOptionId) : '';
   const [fullName, setFullName] = useState(user.fullName);
   const [email, setEmail] = useState(user.email);
   const [employeeCode, setEmployeeCode] = useState(user.employeeCode ?? '');
   const [departmentId, setDepartmentId] = useState(
     user.departmentId ? String(user.departmentId) : '',
   );
-  const [clearanceOptionId, setClearanceOptionId] = useState(user.clearanceOptionId ?? '');
+  const [clearanceOptionId, setClearanceOptionId] = useState(initialClearanceOptionId);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   const currentRank = user.clearanceRank ?? 0;
@@ -113,7 +119,8 @@ function EditUserForm({
     (opt) => String(opt.id) === String(clearanceOptionId),
   );
   const nextRank = selectedClearance?.rank ?? 0;
-  const isClearanceDowngrade = nextRank < currentRank;
+  const clearanceChanged = !isSelf && String(clearanceOptionId) !== initialClearanceOptionId;
+  const isClearanceDowngrade = clearanceChanged && nextRank < currentRank;
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -130,16 +137,21 @@ function EditUserForm({
     onSubmittingChange(true);
     onClearError();
     try {
+      const payload: Record<string, unknown> = {
+        expectedVersion: user.version,
+        fullName: fullName.trim(),
+        email: email.trim(),
+        employeeCode: employeeCode.trim() ? employeeCode.trim() : null,
+        departmentId,
+      };
+      // BUG-10: Chỉ gửi clearanceOptionId khi người dùng thực sự thay đổi so với giá trị gốc (và không cho tự đổi trên tài khoản của chính mình).
+      if (clearanceChanged) {
+        payload['clearanceOptionId'] = clearanceOptionId ? clearanceOptionId : null;
+      }
+
       await apiClient(`/users/${user.id}`, {
         method: 'PATCH',
-        body: JSON.stringify({
-          expectedVersion: user.version,
-          fullName: fullName.trim(),
-          email: email.trim(),
-          employeeCode: employeeCode.trim() ? employeeCode.trim() : null,
-          departmentId,
-          clearanceOptionId: clearanceOptionId ? clearanceOptionId : null,
-        }),
+        body: JSON.stringify(payload),
       });
 
       onClose();
@@ -246,8 +258,9 @@ function EditUserForm({
         <select
           id="edit-user-clearance"
           value={clearanceOptionId}
+          disabled={isSelf}
           onChange={(e) => setClearanceOptionId(e.target.value)}
-          className="w-full min-h-11 sm:h-10 rounded-full border border-[#dddddd] bg-[#ffffff] px-4 py-2 text-xs text-[#222222] focus:outline-none focus:border-[#222222] focus-visible:ring-2 focus-visible:ring-[#222222]/15 cursor-pointer"
+          className="w-full min-h-11 sm:h-10 rounded-full border border-[#dddddd] bg-[#ffffff] px-4 py-2 text-xs text-[#222222] focus:outline-none focus:border-[#222222] focus-visible:ring-2 focus-visible:ring-[#222222]/15 cursor-pointer disabled:bg-[#f7f7f7] disabled:text-[#717171] disabled:cursor-not-allowed"
         >
           <option value="">Chưa cấp / Thu hồi thẩm quyền (Cấp 0)</option>
           {clearanceOptions.map((opt) => (
@@ -256,6 +269,12 @@ function EditUserForm({
             </option>
           ))}
         </select>
+        {isSelf && (
+          <p className="text-[11px] text-[#717171] leading-relaxed">
+            Quản trị viên không thể tự thay đổi cấp thẩm quyền bảo mật của chính mình (vẫn có thể
+            cập nhật họ tên, email, mã nhân viên và phòng ban).
+          </p>
+        )}
         {isClearanceDowngrade && (
           <div className="mt-1.5 rounded-[16px] border border-[#E07912]/40 bg-[#f7f7f7] p-2.5 flex items-start gap-2 text-[11px] text-[#717171]">
             <AlertTriangle

@@ -18,6 +18,7 @@ import {
 interface UsersFilterBarProps {
   totalLoadedCount: number;
   serverTotalCount?: number | null | undefined;
+  totalVisibleCount?: number | null | undefined;
   displayedCount: number;
   filtersActive: boolean;
   canResetQuery: boolean;
@@ -34,6 +35,7 @@ interface UsersFilterBarProps {
 export function UsersFilterBar({
   totalLoadedCount,
   serverTotalCount,
+  totalVisibleCount,
   displayedCount,
   filtersActive,
   canResetQuery,
@@ -44,9 +46,11 @@ export function UsersFilterBar({
 }: UsersFilterBarProps) {
   const sortSelectValue = formatUserSortOption(query.sortField, query.sortDirection);
   const effectiveTotal =
-    typeof serverTotalCount === 'number' && serverTotalCount > totalLoadedCount
-      ? serverTotalCount
-      : totalLoadedCount;
+    typeof totalVisibleCount === 'number'
+      ? totalVisibleCount
+      : typeof serverTotalCount === 'number' && serverTotalCount > totalLoadedCount
+        ? serverTotalCount
+        : totalLoadedCount;
 
   return (
     <CardHeader className="p-4 sm:p-5 pb-3.5 border-b border-[#ebebeb] space-y-3">
@@ -98,7 +102,7 @@ export function UsersFilterBar({
             onChange={(e) => onUpdateQuery({ statusFilter: e.target.value as UserStatusFilter })}
             className={query.statusFilter !== 'ALL' ? 'border-[#222222] font-semibold' : undefined}
           >
-            <option value="ALL">Tất cả trạng thái ({totalLoadedCount})</option>
+            <option value="ALL">Tất cả trạng thái ({effectiveTotal})</option>
             <option value="ACTIVE">Đang hoạt động ({facets.statusCounts.ACTIVE})</option>
             <option value="LOCKED">Tạm khóa ({facets.statusCounts.LOCKED})</option>
             <option value="DISABLED">Vô hiệu hóa ({facets.statusCounts.DISABLED})</option>

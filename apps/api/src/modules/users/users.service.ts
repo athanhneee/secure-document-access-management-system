@@ -6,9 +6,11 @@
 import { ForbiddenException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { getDatabaseClient, type Prisma } from '@sda/database';
 import type { AuthPrincipal, RequestContext } from '../auth/auth.types.js';
+import { LoginRateLimitService } from '../auth/login-rate-limit.service.js';
 import { PasswordService } from '../auth/password.service.js';
 import { AuthorizationService } from '../rbac/authorization.service.js';
 import { RbacAuditService } from '../rbac/rbac-audit.service.js';
+import { buildRbacProfileScopeSummary } from '../rbac/rbac-scope-projection.helper.js';
 import { RealtimeEventsService } from '../realtime/realtime-events.service.js';
 import {
   EMPTY_CLEARANCE_SUMMARY,
@@ -17,6 +19,7 @@ import {
   type CreateUserInput,
   type UpdateUserClearanceInput,
   type UpdateUserInput,
+  type UserLookupCapability,
 } from './users-clearance.helper.js';
 import {
   fetchActiveClearancesByUserIds,
@@ -33,12 +36,116 @@ import {
 
 export type { CreateUserInput, UpdateUserClearanceInput, UpdateUserInput };
 
+export type UserListSortField =
+  'status' | 'department' | 'clearance' | 'action' | 'fullName' | 'email';
+
 export interface ListUsersQueryInput {
   page?: number | undefined;
   pageSize?: number | undefined;
   search?: string | undefined;
   status?: 'ACTIVE' | 'LOCKED' | 'DISABLED' | 'PENDING' | undefined;
+  action?: 'DISABLE' | 'LOCK' | 'UNLOCK' | 'REACTIVATE' | undefined;
+  sortField?: UserListSortField | undefined;
+  sortDir?: 'asc' | 'desc' | undefined;
   departmentId?: bigint | 'UNASSIGNED' | undefined;
+}
+
+export interface UserListFacets {
+  totalVisible: number;
+  statusCounts: Record<'ACTIVE' | 'LOCKED' | 'DISABLED' | 'PENDING', number>;
+  actionCounts: Record<'DISABLE' | 'LOCK' | 'UNLOCK' | 'REACTIVATE', number>;
+  departmentCounts: Record<string, number>;
+  unassignedDepartmentCount: number;
+}
+
+const VI_COLLATOR = new Intl.Collator('vi', { sensitivity: 'base', numeric: true });
+const EFFECTIVE_STATUS_RANK: Record<string, number> = {
+  ACTIVE: 0,
+  LOCKED: 1,
+  PENDING: 2,
+  DISABLED: 3,
+};
+const MAX_IN_MEMORY_SORT_ROWS = 2000;
+
+function resolveEffectiveStatusForSort(
+  user: { status: string; locked_until?: Date | null },
+  nowMs: number,
+): string {
+  if (
+    user.status === 'ACTIVE' &&
+    user.locked_until &&
+    new Date(user.locked_until).getTime() > nowMs
+  ) {
+    return 'LOCKED';
+  }
+  return user.status;
+}
+
+async function computeVisibleUserFacets(
+  database: PrismaClient,
+  scopeWhere: Prisma.UserWhereInput,
+  now: Date,
+): Promise<UserListFacets> {
+  const hasScope = Object.keys(scopeWhere).length > 0;
+  const withScope = (extra: Prisma.UserWhereInput): Prisma.UserWhereInput =>
+    hasScope ? { AND: [scopeWhere, extra] } : extra;
+
+  const [activeNormal, activeTempLocked, hardLocked, disabled, pending, deptGroups] =
+    await Promise.all([
+      database.user.count({
+        where: withScope({
+          status: 'ACTIVE',
+          OR: [{ locked_until: null }, { locked_until: { lte: now } }],
+        }),
+      }),
+      database.user.count({
+        where: withScope({ status: 'ACTIVE', locked_until: { gt: now } }),
+      }),
+      database.user.count({ where: withScope({ status: 'LOCKED' }) }),
+      database.user.count({ where: withScope({ status: 'DISABLED' }) }),
+      database.user.count({ where: withScope({ status: 'PENDING' }) }),
+      typeof database.user.groupBy === 'function'
+        ? database.user.groupBy({
+            by: ['department_id'],
+            where: scopeWhere,
+            _count: { _all: true },
+          })
+        : Promise.resolve(null),
+    ]);
+
+  const statusCounts = {
+    ACTIVE: activeNormal,
+    LOCKED: hardLocked + activeTempLocked,
+    DISABLED: disabled,
+    PENDING: pending,
+  };
+  const rawActive = activeNormal + activeTempLocked;
+  const actionCounts = {
+    DISABLE: rawActive + hardLocked + pending,
+    LOCK: rawActive,
+    UNLOCK: hardLocked + activeTempLocked,
+    REACTIVATE: disabled + pending,
+  };
+  const departmentCounts: Record<string, number> = {};
+  let unassignedDepartmentCount = 0;
+  if (Array.isArray(deptGroups)) {
+    for (const group of deptGroups) {
+      const count = group._count?._all ?? 0;
+      if (group.department_id === null || group.department_id === undefined) {
+        unassignedDepartmentCount += count;
+      } else {
+        departmentCounts[group.department_id.toString()] = count;
+      }
+    }
+  }
+  return {
+    totalVisible:
+      statusCounts.ACTIVE + statusCounts.LOCKED + statusCounts.DISABLED + statusCounts.PENDING,
+    statusCounts,
+    actionCounts,
+    departmentCounts,
+    unassignedDepartmentCount,
+  };
 }
 
 type PrismaClient = ReturnType<typeof getDatabaseClient>;
@@ -53,6 +160,7 @@ export class UsersService {
     private readonly audit: RbacAuditService,
     @Optional() databaseClient?: PrismaClient,
     @Optional() private readonly realtime?: RealtimeEventsService,
+    @Optional() private readonly loginRateLimit?: LoginRateLimitService,
   ) {
     try {
       this.database = databaseClient ?? getDatabaseClient();
@@ -95,43 +203,7 @@ export class UsersService {
         : Promise.resolve(0),
     ]);
     const { departments, ...userFields } = user;
-    const userManageGrants = grants.filter(
-      (grant) => grant.resource === 'USER' && grant.action === 'MANAGE',
-    );
-    const hasGlobalUserManage = userManageGrants.some(
-      (grant) => (grant.scopeDepartmentId ?? null) === null,
-    );
-    const userManageDepartmentIds = [
-      ...new Set(
-        userManageGrants
-          .map((grant) => grant.scopeDepartmentId)
-          .filter((id): id is bigint => id !== null && id !== undefined)
-          .map((id) => id.toString()),
-      ),
-    ].sort();
-    const docUploadGrants = grants.filter(
-      (grant) =>
-        grant.resource === 'DOCUMENT' &&
-        (grant.action === 'UPLOAD' || grant.action === 'CLASSIFY' || grant.action === 'MANAGE'),
-    );
-    const hasGlobalDocumentUpload = docUploadGrants.some(
-      (grant) => (grant.scopeDepartmentId ?? null) === null,
-    );
-    const documentUploadDepartmentIds = [
-      ...new Set(
-        docUploadGrants
-          .map((grant) => grant.scopeDepartmentId)
-          .filter((id): id is bigint => id !== null && id !== undefined)
-          .map((id) => id.toString()),
-      ),
-    ].sort();
-    const globalPermissions = [
-      ...new Set(
-        grants
-          .filter((grant) => (grant.scopeDepartmentId ?? null) === null)
-          .map((grant) => `${grant.resource}:${grant.action}`),
-      ),
-    ].sort();
+    const scopeSummary = buildRbacProfileScopeSummary(grants);
     return {
       ...presentUserRecord(userFields),
       departmentName: departments?.name ?? null,
@@ -139,17 +211,12 @@ export class UsersService {
       mfaVerified: Boolean(principal.mfa),
       ...clearance,
       roles: [...new Set(grants.map((grant) => grant.roleCode))].sort(),
-      permissions: [...new Set(grants.map((grant) => `${grant.resource}:${grant.action}`))].sort(),
-      globalPermissions,
-      hasGlobalUserManage,
-      userManageDepartmentIds,
-      hasGlobalDocumentUpload,
-      documentUploadDepartmentIds,
+      ...scopeSummary,
     };
   }
 
-  async lookup(principal?: AuthPrincipal) {
-    return lookupUsersWithClearance(this.database, this.authorization, principal);
+  async lookup(principal?: AuthPrincipal, capability?: UserLookupCapability) {
+    return lookupUsersWithClearance(this.database, this.authorization, principal, capability);
   }
 
   async clearanceOptions() {
@@ -157,24 +224,50 @@ export class UsersService {
   }
 
   /**
-   * Thuật toán: Liệt kê người dùng phân trang & lọc máy chủ theo bao đóng cây con phòng ban (`take: pageSize`, mặc định `200`),
-   * giữ nguyên mảng `data` cấp 1 kèm siêu dữ liệu `{ total, page, pageSize, totalPages, truncated }` tương thích ngược 100%.
+   * Thuật toán: Liệt kê người dùng phân trang, lọc (trạng thái, thao tác, phòng ban, tìm kiếm), sắp xếp toàn cục phía máy chủ
+   * và thống kê facet toàn phạm vi hiển thị (`facets`) nhằm đảm bảo chính xác tuyệt đối khi vượt quá 20 bản ghi (`BUG-20`).
    */
   async list(principal: AuthPrincipal, query?: ListUsersQueryInput) {
     const page = query?.page ?? 1;
     const pageSize = query?.pageSize ?? 200;
     const skip = (page - 1) * pageSize;
+    const now = new Date();
     const visible = await this.authorization.visibleDepartmentIds(principal, 'USER', 'MANAGE');
+    const scopeWhere: Prisma.UserWhereInput =
+      visible !== null ? { department_id: { in: visible } } : {};
+    const hasCount = typeof this.database.user.count === 'function';
 
     if (query?.departmentId === 'UNASSIGNED' && visible !== null) {
-      return { data: [], total: 0, page, pageSize, totalPages: 1, truncated: false };
+      const facets = hasCount
+        ? await computeVisibleUserFacets(this.database, scopeWhere, now)
+        : undefined;
+      return {
+        data: [],
+        total: 0,
+        page,
+        pageSize,
+        totalPages: 1,
+        truncated: false,
+        ...(facets ? { facets } : {}),
+      };
     }
     if (
       typeof query?.departmentId === 'bigint' &&
       visible !== null &&
       !visible.includes(query.departmentId)
     ) {
-      return { data: [], total: 0, page, pageSize, totalPages: 1, truncated: false };
+      const facets = hasCount
+        ? await computeVisibleUserFacets(this.database, scopeWhere, now)
+        : undefined;
+      return {
+        data: [],
+        total: 0,
+        page,
+        pageSize,
+        totalPages: 1,
+        truncated: false,
+        ...(facets ? { facets } : {}),
+      };
     }
 
     const where: Prisma.UserWhereInput = {};
@@ -186,8 +279,32 @@ export class UsersService {
       where.department_id = { in: visible };
     }
 
-    if (query?.status) {
+    const andClauses: Prisma.UserWhereInput[] = [];
+    if (query?.status === 'LOCKED') {
+      // BUG-09: Khi lọc trạng thái LOCKED, bao gồm cả tài khoản đang bị tạm khóa tự động do brute-force (`status = 'ACTIVE'` & `locked_until > now`).
+      andClauses.push({
+        OR: [{ status: 'LOCKED' }, { status: 'ACTIVE', locked_until: { gt: now } }],
+      });
+    } else if (query?.status === 'ACTIVE') {
+      where.status = 'ACTIVE';
+      andClauses.push({
+        OR: [{ locked_until: null }, { locked_until: { lte: now } }],
+      });
+    } else if (query?.status) {
       where.status = query.status;
+    }
+
+    // BUG-20: Đẩy lọc theo thao tác khả dụng (`DISABLE`, `LOCK`, `UNLOCK`, `REACTIVATE`) xuống máy chủ để không sót bản ghi ở trang 2+.
+    if (query?.action === 'LOCK') {
+      andClauses.push({ status: 'ACTIVE' });
+    } else if (query?.action === 'UNLOCK') {
+      andClauses.push({
+        OR: [{ status: 'LOCKED' }, { status: 'ACTIVE', locked_until: { gt: now } }],
+      });
+    } else if (query?.action === 'DISABLE') {
+      andClauses.push({ status: { not: 'DISABLED' } });
+    } else if (query?.action === 'REACTIVATE') {
+      andClauses.push({ status: { in: ['DISABLED', 'PENDING'] } });
     }
 
     const trimmedSearch = query?.search?.trim();
@@ -199,38 +316,95 @@ export class UsersService {
         { employee_code: { contains: trimmedSearch, mode: 'insensitive' } },
       ];
     }
+    if (
+      andClauses.length === 1 &&
+      !where.OR &&
+      !(where.status !== undefined && 'status' in andClauses[0]!)
+    ) {
+      Object.assign(where, andClauses[0]);
+    } else if (andClauses.length > 0) {
+      where.AND = andClauses;
+    }
 
-    const hasCount = typeof this.database.user.count === 'function';
-    const [users, countedTotal] = await Promise.all([
-      this.database.user.findMany({
-        where,
-        orderBy: [{ full_name: 'asc' }, { id: 'asc' }],
-        ...(skip > 0 ? { skip } : {}),
-        take: pageSize,
-        select: {
-          id: true,
-          username: true,
-          email: true,
-          full_name: true,
-          employee_code: true,
-          department_id: true,
-          status: true,
-          locked_until: true,
-          version: true,
-        },
-      }),
+    const sortField = query?.sortField;
+    const sortDir: 'asc' | 'desc' = query?.sortDir === 'desc' ? 'desc' : 'asc';
+    const needsComputedSort =
+      sortField === 'clearance' || sortField === 'status' || sortField === 'action';
+
+    const userSelect = {
+      id: true,
+      username: true,
+      email: true,
+      full_name: true,
+      employee_code: true,
+      department_id: true,
+      status: true,
+      locked_until: true,
+      version: true,
+    } as const;
+
+    const sqlOrderBy: Prisma.UserOrderByWithRelationInput[] =
+      sortField === 'email'
+        ? [{ email: sortDir }, { full_name: 'asc' }, { id: 'asc' }]
+        : sortField === 'department'
+          ? [{ departments: { name: sortDir } }, { full_name: 'asc' }, { id: 'asc' }]
+          : sortField === 'fullName'
+            ? [{ full_name: sortDir }, { id: 'asc' }]
+            : [{ full_name: 'asc' }, { id: 'asc' }];
+
+    const [countedTotal, facets] = await Promise.all([
       hasCount ? this.database.user.count({ where }) : Promise.resolve<number | null>(null),
+      hasCount
+        ? computeVisibleUserFacets(this.database, scopeWhere, now)
+        : Promise.resolve<UserListFacets | undefined>(undefined),
     ]);
+
+    const useFullSetComputedSort =
+      needsComputedSort && (countedTotal === null || countedTotal <= MAX_IN_MEMORY_SORT_ROWS);
+
+    const rawUsers = await this.database.user.findMany({
+      where,
+      orderBy: sqlOrderBy,
+      ...(useFullSetComputedSort
+        ? { take: MAX_IN_MEMORY_SORT_ROWS }
+        : { ...(skip > 0 ? { skip } : {}), take: pageSize }),
+      select: userSelect,
+    });
 
     const clearancesByUser = await fetchActiveClearancesByUserIds(
       this.database,
-      users.map((user) => user.id),
+      rawUsers.map((user) => user.id),
     );
-    const data = users.map((user) => ({
+
+    let orderedUsers = rawUsers;
+    if (useFullSetComputedSort) {
+      const dirMultiplier = sortDir === 'desc' ? -1 : 1;
+      const nowMs = now.getTime();
+      orderedUsers = [...rawUsers].sort((a, b) => {
+        let primaryCmp = 0;
+        if (sortField === 'clearance') {
+          const rankA = clearancesByUser.get(a.id.toString())?.clearanceRank ?? 0;
+          const rankB = clearancesByUser.get(b.id.toString())?.clearanceRank ?? 0;
+          primaryCmp = rankA - rankB;
+        } else {
+          const statusA = resolveEffectiveStatusForSort(a, nowMs);
+          const statusB = resolveEffectiveStatusForSort(b, nowMs);
+          primaryCmp =
+            (EFFECTIVE_STATUS_RANK[statusA] ?? 99) - (EFFECTIVE_STATUS_RANK[statusB] ?? 99);
+        }
+        if (primaryCmp !== 0) return primaryCmp * dirMultiplier;
+        const nameCmp = VI_COLLATOR.compare(a.full_name, b.full_name);
+        if (nameCmp !== 0) return nameCmp;
+        return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+      });
+      orderedUsers = orderedUsers.slice(skip, skip + pageSize);
+    }
+
+    const data = orderedUsers.map((user) => ({
       ...presentUserRecord(user),
       ...(clearancesByUser.get(user.id.toString()) ?? EMPTY_CLEARANCE_SUMMARY),
     }));
-    const total = countedTotal ?? skip + data.length;
+    const total = countedTotal ?? (useFullSetComputedSort ? rawUsers.length : skip + data.length);
     const totalPages = Math.max(1, Math.ceil(total / pageSize));
     const truncated = total > data.length;
 
@@ -241,6 +415,7 @@ export class UsersService {
       pageSize,
       totalPages,
       truncated,
+      ...(facets ? { facets } : {}),
     };
   }
 
@@ -359,8 +534,13 @@ export class UsersService {
     return updated;
   }
 
-  unlock(principal: AuthPrincipal, id: bigint, expectedVersion: number, context: RequestContext) {
-    return executeChangeUserStatus({
+  async unlock(
+    principal: AuthPrincipal,
+    id: bigint,
+    expectedVersion: number,
+    context: RequestContext,
+  ) {
+    const unlocked = await executeChangeUserStatus({
       database: this.database,
       authorization: this.authorization,
       audit: this.audit,
@@ -371,6 +551,23 @@ export class UsersService {
       action: 'USER_UNLOCKED',
       context,
     });
+    // BUG-09: Xóa đồng bộ cửa sổ phạt brute-force theo username & email để người dùng được mở khóa có thể đăng nhập lại ngay lập tức.
+    if (this.loginRateLimit && typeof this.loginRateLimit.clearAccount === 'function') {
+      const keysToClear = [
+        typeof unlocked['username'] === 'string'
+          ? unlocked['username'].normalize('NFKC').trim().toLowerCase()
+          : '',
+        typeof unlocked['email'] === 'string'
+          ? unlocked['email'].normalize('NFKC').trim().toLowerCase()
+          : '',
+      ].filter((k) => k.length > 0);
+      await Promise.all(
+        [...new Set(keysToClear)].map((accountKey) =>
+          this.loginRateLimit!.clearAccount(accountKey, 'login').catch(() => {}),
+        ),
+      );
+    }
+    return unlocked;
   }
 
   /**

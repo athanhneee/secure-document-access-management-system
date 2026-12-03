@@ -12,6 +12,7 @@ export interface UserQueryRecord {
   email: string;
   employeeCode?: string | null | undefined;
   status: string;
+  lockedUntil?: string | null | undefined;
   departmentId: string | null;
   clearanceCode?: string | null | undefined;
   clearanceName?: string | null | undefined;
@@ -54,6 +55,14 @@ export interface UserFilterFacets {
   statusCounts: Record<'ACTIVE' | 'LOCKED' | 'DISABLED' | 'PENDING', number>;
   actionCounts: Record<'DISABLE' | 'LOCK' | 'UNLOCK' | 'REACTIVATE', number>;
   departmentOptions: DepartmentFacetOption[];
+  unassignedDepartmentCount: number;
+}
+
+export interface ServerUserFilterFacets {
+  totalVisible: number;
+  statusCounts: Record<'ACTIVE' | 'LOCKED' | 'DISABLED' | 'PENDING', number>;
+  actionCounts: Record<'DISABLE' | 'LOCK' | 'UNLOCK' | 'REACTIVATE', number>;
+  departmentCounts: Record<string, number>;
   unassignedDepartmentCount: number;
 }
 
@@ -112,6 +121,28 @@ function normalizeStatus(status: string): string {
   return status.trim().toUpperCase();
 }
 
+/**
+ * Thuật toán: Nhận Diện Tài Khoản Đang Bị Tạm Khóa Tự Động Do Brute-Force (`isTempBruteForceLocked`, BUG-09)
+ * Mục đích: Phân biệt tài khoản `status === 'ACTIVE'` nhưng còn mốc `lockedUntil > now` để hiển thị nhãn cảnh báo
+ * "Tạm khóa (Brute-force)", tính vào nhóm `LOCKED` và bật thao tác "Mở khóa".
+ */
+export function isTempBruteForceLocked(
+  user: Pick<UserQueryRecord, 'status' | 'lockedUntil'>,
+  nowMs = Date.now(),
+): boolean {
+  if (normalizeStatus(user.status) !== 'ACTIVE') return false;
+  if (!user.lockedUntil) return false;
+  const lockedMs = Date.parse(user.lockedUntil);
+  return Number.isFinite(lockedMs) && lockedMs > nowMs;
+}
+
+function getEffectiveUserStatus(
+  user: Pick<UserQueryRecord, 'status' | 'lockedUntil'>,
+  nowMs = Date.now(),
+): string {
+  return isTempBruteForceLocked(user, nowMs) ? 'LOCKED' : normalizeStatus(user.status);
+}
+
 function getStatusRank(status: string): number {
   return STATUS_PRIORITY_RANK[normalizeStatus(status)] ?? 99;
 }
@@ -145,11 +176,16 @@ export function resolveUserDepartmentName(
 }
 
 /**
- * Thuật toán: Khớp Tài Khoản Với Bộ Lọc Thao Tác Khả Dụng Trên Cột `Thao tác` (`matchesUserActionFilter`, BUG-105)
- * Đồng bộ máy trạng thái vòng đời người dùng: `LOCK` chỉ áp dụng cho `ACTIVE`, `UNLOCK` cho `LOCKED`,
+ * Thuật toán: Khớp Tài Khoản Với Bộ Lọc Thao Tác Khả Dụng Trên Cột `Thao tác` (`matchesUserActionFilter`, BUG-105 & BUG-09)
+ * Đồng bộ máy trạng thái vòng đời người dùng: `LOCK` áp dụng cho `ACTIVE`, `UNLOCK` cho `LOCKED` hoặc tài khoản `ACTIVE` đang tạm khóa brute-force (`lockedUntil > now`),
  * `REACTIVATE` cho `DISABLED` hoặc `PENDING`, và `DISABLE` cho mọi trạng thái khác `DISABLED`.
  */
-export function matchesUserActionFilter(status: string, actionFilter: UserActionFilter): boolean {
+export function matchesUserActionFilter(
+  status: string,
+  actionFilter: UserActionFilter,
+  lockedUntil?: string | null,
+  nowMs = Date.now(),
+): boolean {
   const normalized = normalizeStatus(status);
   switch (actionFilter) {
     case 'ALL':
@@ -159,7 +195,10 @@ export function matchesUserActionFilter(status: string, actionFilter: UserAction
     case 'LOCK':
       return normalized === 'ACTIVE';
     case 'UNLOCK':
-      return normalized === 'LOCKED';
+      return (
+        normalized === 'LOCKED' ||
+        isTempBruteForceLocked({ status: normalized, lockedUntil }, nowMs)
+      );
     case 'REACTIVATE':
       return normalized === 'DISABLED' || normalized === 'PENDING';
   }
@@ -241,21 +280,31 @@ export function computeUserFilterFacets(
   const deptCounts = new Map<string, number>();
   let unassignedDepartmentCount = 0;
 
+  const nowMs = Date.now();
   for (const user of users) {
     const normalizedStatus = normalizeStatus(user.status);
+    const effectiveStatus = getEffectiveUserStatus(user, nowMs);
     if (
-      normalizedStatus === 'ACTIVE' ||
-      normalizedStatus === 'LOCKED' ||
-      normalizedStatus === 'DISABLED' ||
-      normalizedStatus === 'PENDING'
+      effectiveStatus === 'ACTIVE' ||
+      effectiveStatus === 'LOCKED' ||
+      effectiveStatus === 'DISABLED' ||
+      effectiveStatus === 'PENDING'
     ) {
-      statusCounts[normalizedStatus] += 1;
+      statusCounts[effectiveStatus] += 1;
     }
 
-    if (matchesUserActionFilter(normalizedStatus, 'DISABLE')) actionCounts.DISABLE += 1;
-    if (matchesUserActionFilter(normalizedStatus, 'LOCK')) actionCounts.LOCK += 1;
-    if (matchesUserActionFilter(normalizedStatus, 'UNLOCK')) actionCounts.UNLOCK += 1;
-    if (matchesUserActionFilter(normalizedStatus, 'REACTIVATE')) actionCounts.REACTIVATE += 1;
+    if (matchesUserActionFilter(normalizedStatus, 'DISABLE', user.lockedUntil, nowMs)) {
+      actionCounts.DISABLE += 1;
+    }
+    if (matchesUserActionFilter(normalizedStatus, 'LOCK', user.lockedUntil, nowMs)) {
+      actionCounts.LOCK += 1;
+    }
+    if (matchesUserActionFilter(normalizedStatus, 'UNLOCK', user.lockedUntil, nowMs)) {
+      actionCounts.UNLOCK += 1;
+    }
+    if (matchesUserActionFilter(normalizedStatus, 'REACTIVATE', user.lockedUntil, nowMs)) {
+      actionCounts.REACTIVATE += 1;
+    }
 
     const deptName = resolveUserDepartmentName(user, departmentNamesById);
     if (deptName === null) {
@@ -286,6 +335,32 @@ export function computeUserFilterFacets(
 }
 
 /**
+ * Thuật toán: Hợp Nhất Thống Kê Facet Toàn Cục Từ Máy Chủ Với Danh Mục Phòng Ban Tiếng Việt (`mergeServerUserFilterFacets`, BUG-20)
+ */
+export function mergeServerUserFilterFacets(
+  serverFacets: ServerUserFilterFacets,
+  departments: readonly DepartmentQueryRecord[],
+): UserFilterFacets {
+  const departmentOptions: DepartmentFacetOption[] = [...departments]
+    .map((dept) => {
+      const id = String(dept.id);
+      return {
+        id,
+        name: dept.name,
+        count: serverFacets.departmentCounts[id] ?? 0,
+      };
+    })
+    .sort((a, b) => VI_COLLATOR.compare(a.name, b.name));
+
+  return {
+    statusCounts: { ...serverFacets.statusCounts },
+    actionCounts: { ...serverFacets.actionCounts },
+    departmentOptions,
+    unassignedDepartmentCount: serverFacets.unassignedDepartmentCount,
+  };
+}
+
+/**
  * Thuật toán: Lọc Đa Chiều Kết Hợp Sắp Xếp Xác Định Danh Sách Tài Khoản (`filterAndSortUsers`)
  * Mục đích: Kết hợp bộ lọc tìm kiếm, trạng thái, phòng ban và thao tác khả dụng, sau đó sắp xếp bất biến theo tiêu chí đã chọn với bộ phá vỡ hòa nhất quán.
  */
@@ -298,11 +373,13 @@ export function filterAndSortUsers<T extends UserQueryRecord>(
   const normalizedQuery = query.searchQuery.trim().toLowerCase();
   const dirMultiplier = query.sortDirection === 'desc' ? -1 : 1;
 
+  const nowMs = Date.now();
   const filtered = users.filter((user) => {
     const normalizedStatus = normalizeStatus(user.status);
+    const effectiveStatus = getEffectiveUserStatus(user, nowMs);
     const resolvedDeptName = resolveUserDepartmentName(user, departmentNamesById);
 
-    if (query.statusFilter !== 'ALL' && normalizedStatus !== query.statusFilter) {
+    if (query.statusFilter !== 'ALL' && effectiveStatus !== query.statusFilter) {
       return false;
     }
 
@@ -314,7 +391,7 @@ export function filterAndSortUsers<T extends UserQueryRecord>(
       }
     }
 
-    if (!matchesUserActionFilter(normalizedStatus, query.actionFilter)) {
+    if (!matchesUserActionFilter(normalizedStatus, query.actionFilter, user.lockedUntil, nowMs)) {
       return false;
     }
 
@@ -323,6 +400,7 @@ export function filterAndSortUsers<T extends UserQueryRecord>(
       const employeeCode = (user.employeeCode ?? '').toLowerCase();
       const clearanceText =
         `${user.clearanceName ?? 'chưa cấp'} ${user.clearanceCode ?? ''}`.toLowerCase();
+      const tempLockText = isTempBruteForceLocked(user, nowMs) ? 'tạm khóa brute-force locked' : '';
       const matchesText =
         user.fullName.toLowerCase().includes(normalizedQuery) ||
         user.username.toLowerCase().includes(normalizedQuery) ||
@@ -330,7 +408,8 @@ export function filterAndSortUsers<T extends UserQueryRecord>(
         employeeCode.includes(normalizedQuery) ||
         deptLabel.includes(normalizedQuery) ||
         clearanceText.includes(normalizedQuery) ||
-        normalizedStatus.toLowerCase().includes(normalizedQuery);
+        normalizedStatus.toLowerCase().includes(normalizedQuery) ||
+        tempLockText.includes(normalizedQuery);
       if (!matchesText) return false;
     }
 
@@ -340,12 +419,14 @@ export function filterAndSortUsers<T extends UserQueryRecord>(
   return filtered.sort((a, b) => {
     const deptA = resolveUserDepartmentName(a, departmentNamesById);
     const deptB = resolveUserDepartmentName(b, departmentNamesById);
+    const effStatusA = getEffectiveUserStatus(a, nowMs);
+    const effStatusB = getEffectiveUserStatus(b, nowMs);
 
     let primaryCmp = 0;
 
     switch (query.sortField) {
       case 'status':
-        primaryCmp = getStatusRank(a.status) - getStatusRank(b.status);
+        primaryCmp = getStatusRank(effStatusA) - getStatusRank(effStatusB);
         break;
       case 'clearance':
         primaryCmp = (a.clearanceRank ?? 0) - (b.clearanceRank ?? 0);
@@ -362,7 +443,7 @@ export function filterAndSortUsers<T extends UserQueryRecord>(
         }
         break;
       case 'action':
-        primaryCmp = getActionRank(a.status) - getActionRank(b.status);
+        primaryCmp = getActionRank(effStatusA) - getActionRank(effStatusB);
         break;
       case 'fullName':
         primaryCmp = VI_COLLATOR.compare(a.fullName, b.fullName);

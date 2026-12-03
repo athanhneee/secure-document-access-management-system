@@ -67,16 +67,19 @@ async function resolveClearanceVisibilityScope(
     return { global: false, departmentIds: new Set<string>() };
   }
   if (typeof authorization.visibleDepartmentIds === 'function') {
-    const [grantScope, userManageScope] = await Promise.all([
+    const [grantScope, userManageScope, docManageScope] = await Promise.all([
       authorization.visibleDepartmentIds(principal, 'ACCESS_GRANT', 'CREATE'),
       authorization.visibleDepartmentIds(principal, 'USER', 'MANAGE'),
+      authorization.visibleDepartmentIds(principal, 'DOCUMENT', 'MANAGE'),
     ]);
-    if (grantScope === null || userManageScope === null) {
+    if (grantScope === null || userManageScope === null || docManageScope === null) {
       return { global: true, departmentIds: new Set<string>() };
     }
     return {
       global: false,
-      departmentIds: new Set([...grantScope, ...userManageScope].map((id) => id.toString())),
+      departmentIds: new Set(
+        [...grantScope, ...userManageScope, ...docManageScope].map((id) => id.toString()),
+      ),
     };
   }
   const hasGlobal =
@@ -84,6 +87,9 @@ async function resolveClearanceVisibilityScope(
       requireGlobal: true,
     })) ||
     (await authorization.hasPermission(principal, 'USER', 'MANAGE', {
+      requireGlobal: true,
+    })) ||
+    (await authorization.hasPermission(principal, 'DOCUMENT', 'MANAGE', {
       requireGlobal: true,
     }));
   return { global: hasGlobal, departmentIds: new Set<string>() };
@@ -97,10 +103,13 @@ async function resolveClearanceVisibilityScope(
  *     hay các tài khoản đặc quyền (`SYSTEM_ADMIN`, `SECURITY_OFFICER`, `AUDITOR`, Custom Role đặc quyền).
  *   - Chỉ hiển thị `CLEARANCE_LEVEL` cho nhân sự thuộc phòng ban mà người gọi nắm quyền `ACCESS_GRANT:CREATE` hoặc `USER:MANAGE`.
  */
+export type UserLookupCapability = 'DOCUMENT_MANAGE';
+
 export async function lookupUsersWithClearance(
   database: PrismaClient,
   authorization: AuthorizationService,
   principal?: AuthPrincipal,
+  capability?: UserLookupCapability,
 ) {
   const now = new Date();
   const visibility = await resolveClearanceVisibilityScope(authorization, principal);
@@ -117,9 +126,11 @@ export async function lookupUsersWithClearance(
       username: true,
       full_name: true,
       department_id: true,
-      departments: { select: { id: true, name: true } },
+      locked_until: true,
+      departments: { select: { id: true, name: true, is_active: true } },
       user_roles_user_roles_user_idTousers: {
         where: {
+          valid_from: { lte: now },
           OR: [{ valid_to: null }, { valid_to: { gt: now } }],
           roles: { is_active: true },
         },
@@ -150,34 +161,68 @@ export async function lookupUsersWithClearance(
     },
   });
 
-  const eligibleUsers =
+  type LookupRoleLink = {
+    roles?: {
+      code?: string;
+      role_permissions?: Array<{
+        permissions?: { code: string; resource_type?: string; action?: string };
+      }>;
+    };
+  };
+
+  const extractActiveRoleLinks = (u: (typeof users)[number]): LookupRoleLink[] =>
+    (
+      u as {
+        user_roles_user_roles_user_idTousers?: LookupRoleLink[];
+      }
+    ).user_roles_user_roles_user_idTousers ?? [];
+
+  const holdsPrivilegedRole = (links: LookupRoleLink[]): boolean =>
+    links.some((link) => {
+      const roleObj = link.roles;
+      if (!roleObj) return false;
+      const perms = (roleObj.role_permissions ?? [])
+        .map((rp) => rp.permissions)
+        .filter((p): p is NonNullable<typeof p> => Boolean(p));
+      return isPrivilegedSeparationRoleOrCapability(roleObj.code, perms);
+    });
+
+  const holdsDocumentManageCapability = (links: LookupRoleLink[]): boolean =>
+    links.some((link) => {
+      const roleObj = link.roles;
+      if (!roleObj) return false;
+      const perms = (roleObj.role_permissions ?? [])
+        .map((rp) => rp.permissions)
+        .filter((p): p is NonNullable<typeof p> => Boolean(p));
+      return perms.some(
+        (p) =>
+          (p.resource_type === 'DOCUMENT' && p.action === 'MANAGE') || p.code === 'DOCUMENT_MANAGE',
+      );
+    });
+
+  let eligibleUsers =
     !canManageUsers && principal
       ? users.filter((u) => {
           if (u.id === principal.userId) return false;
-          const activeRoleLinks =
-            (
-              u as {
-                user_roles_user_roles_user_idTousers?: Array<{
-                  roles?: {
-                    code?: string;
-                    role_permissions?: Array<{
-                      permissions?: { code: string; resource_type?: string; action?: string };
-                    }>;
-                  };
-                }>;
-              }
-            ).user_roles_user_roles_user_idTousers ?? [];
-          const holdsPrivilegedCapability = activeRoleLinks.some((link) => {
-            const roleObj = link.roles;
-            if (!roleObj) return false;
-            const perms = (roleObj.role_permissions ?? [])
-              .map((rp) => rp.permissions)
-              .filter((p): p is NonNullable<typeof p> => Boolean(p));
-            return isPrivilegedSeparationRoleOrCapability(roleObj.code, perms);
-          });
-          return !holdsPrivilegedCapability;
+          return !holdsPrivilegedRole(extractActiveRoleLinks(u));
         })
       : users;
+
+  // BUG-20: Lọc danh sách ứng viên bàn giao quyền sở hữu tài liệu chỉ gồm người dùng đang hoạt động, không tạm khóa brute-force,
+  // thuộc phòng ban đang hoạt động, không vướng vai trò đặc quyền SoD và có quyền `DOCUMENT:MANAGE` hiệu lực.
+  if (capability === 'DOCUMENT_MANAGE') {
+    eligibleUsers = eligibleUsers.filter((u) => {
+      if (principal && u.id === principal.userId) return false;
+      const lockedUntil = (u as { locked_until?: Date | null }).locked_until;
+      if (lockedUntil && new Date(lockedUntil).getTime() > now.getTime()) return false;
+      if (u.department_id === null || u.department_id === undefined) return false;
+      const dept = u.departments as { is_active?: boolean } | null | undefined;
+      if (dept && dept.is_active === false) return false;
+      const links = extractActiveRoleLinks(u);
+      if (holdsPrivilegedRole(links)) return false;
+      return holdsDocumentManageCapability(links);
+    });
+  }
 
   return {
     data: eligibleUsers.map((u) => {

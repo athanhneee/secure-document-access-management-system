@@ -24,6 +24,7 @@ export {
   formatUserSortOption,
   hasActiveUserFilters,
   isNonDefaultUserQuery,
+  isTempBruteForceLocked,
   matchesUserActionFilter,
   parseUserSortOption,
   resolveUserDepartmentName,

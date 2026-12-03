@@ -22,6 +22,7 @@ interface DepartmentModalProps {
   onOpenChange: (open: boolean) => void;
   department: DepartmentRow | null;
   departments: DepartmentRow[];
+  hasGlobalDepartmentManage?: boolean | undefined;
   onClearError: () => void;
   onSuccess: (message: string) => Promise<void>;
   onError: (errorMessage: string) => void;
@@ -39,6 +40,7 @@ export function DepartmentModal({
   onOpenChange,
   department,
   departments,
+  hasGlobalDepartmentManage = true,
   onClearError,
   onSuccess,
   onError,
@@ -73,6 +75,7 @@ export function DepartmentModal({
             key={department ? `${department.id}-${department.version}` : 'create-department'}
             department={department}
             departments={departments}
+            hasGlobalDepartmentManage={hasGlobalDepartmentManage}
             isSubmitting={isSubmitting}
             setIsSubmitting={setIsSubmitting}
             onClose={() => onOpenChange(false)}
@@ -89,6 +92,7 @@ export function DepartmentModal({
 interface DepartmentFormProps {
   department: DepartmentRow | null;
   departments: DepartmentRow[];
+  hasGlobalDepartmentManage: boolean;
   isSubmitting: boolean;
   setIsSubmitting: (busy: boolean) => void;
   onClose: () => void;
@@ -100,6 +104,7 @@ interface DepartmentFormProps {
 function DepartmentForm({
   department,
   departments,
+  hasGlobalDepartmentManage,
   isSubmitting,
   setIsSubmitting,
   onClose,
@@ -108,9 +113,16 @@ function DepartmentForm({
   onError,
 }: DepartmentFormProps) {
   const isEdit = Boolean(department);
+  const defaultScopedParentId = useMemo(() => {
+    if (isEdit) return department?.parentId ? String(department.parentId) : '';
+    if (hasGlobalDepartmentManage) return '';
+    const firstActive = departments.find((d) => d.isActive);
+    return firstActive ? String(firstActive.id) : '';
+  }, [department, departments, hasGlobalDepartmentManage, isEdit]);
   const [code, setCode] = useState(department?.code ?? '');
   const [name, setName] = useState(department?.name ?? '');
-  const [parentId, setParentId] = useState(department?.parentId ? String(department.parentId) : '');
+  const [parentId, setParentId] = useState(defaultScopedParentId);
+  const allowRootParent = hasGlobalDepartmentManage || (isEdit && !department?.parentId);
 
   const excludedSubtreeIds = useMemo(
     () =>
@@ -127,6 +139,8 @@ function DepartmentForm({
       ),
     [departments, excludedSubtreeIds, parentId],
   );
+  const hasSelectedParentInCandidates =
+    parentId !== '' && parentCandidates.some((d) => String(d.id) === parentId);
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -140,6 +154,12 @@ function DepartmentForm({
     if (!isEdit && !DEPT_CODE_REGEX.test(normalizedCode)) {
       onError(
         'Mã phòng ban phải dài 2–30 ký tự, chỉ gồm chữ in hoa (A-Z), số (0-9) và dấu gạch dưới (_).',
+      );
+      return;
+    }
+    if (!allowRootParent && !parentId) {
+      onError(
+        'Quản trị viên phân phạm vi phòng ban cần chọn một phòng ban cấp trên hợp lệ trong phạm vi quản lý.',
       );
       return;
     }
@@ -218,21 +238,35 @@ function DepartmentForm({
 
       <div className="space-y-1">
         <label htmlFor="dept-modal-parent" className="font-medium text-[#222222]">
-          Phòng ban cấp trên
+          Phòng ban cấp trên {!allowRootParent && <span className="text-[#C13515]">*</span>}
         </label>
         <Select
           id="dept-modal-parent"
-          disabled={isSubmitting}
+          disabled={
+            isSubmitting || (!allowRootParent && parentCandidates.length === 0 && !parentId)
+          }
           value={parentId}
           onChange={(e) => setParentId(e.target.value)}
         >
-          <option value="">Trụ sở chính (Cấp cao nhất)</option>
+          {allowRootParent && <option value="">Trụ sở chính (Cấp cao nhất)</option>}
+          {!allowRootParent && parentCandidates.length === 0 && !parentId && (
+            <option value="">Chưa có phòng ban cấp trên khả dụng</option>
+          )}
+          {isEdit && parentId !== '' && !hasSelectedParentInCandidates && (
+            <option value={parentId}>Đơn vị cấp trên hiện tại (#{parentId})</option>
+          )}
           {parentCandidates.map((d) => (
             <option key={d.id} value={String(d.id)}>
               {d.name} ({d.code})
             </option>
           ))}
         </Select>
+        {!hasGlobalDepartmentManage && (
+          <p className="text-[11px] text-[#717171]">
+            Phạm vi phân quyền của bạn chỉ cho phép tạo hoặc đặt phòng ban trực thuộc các đơn vị
+            trong nhánh phòng ban được giao.
+          </p>
+        )}
       </div>
 
       <DialogFooter className="pt-2">

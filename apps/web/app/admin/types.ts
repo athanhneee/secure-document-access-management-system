@@ -18,6 +18,7 @@ export interface UserRow {
   email: string;
   employeeCode?: string | null | undefined;
   status: string;
+  lockedUntil?: string | null | undefined;
   departmentId: string | null;
   clearanceOptionId?: string | null | undefined;
   clearanceCode?: string | null | undefined;

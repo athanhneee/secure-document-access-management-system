@@ -454,6 +454,8 @@ const EXACT_MESSAGE_MAP: Readonly<Record<string, string>> = {
     'Quản trị viên không thể tự khóa tài khoản của chính mình.',
   'administrators cannot disable themselves.':
     'Quản trị viên không thể tự vô hiệu hóa tài khoản của chính mình.',
+  'administrators cannot modify their own security clearance.':
+    'Quản trị viên không thể tự thay đổi cấp thẩm quyền bảo mật của chính mình.',
   'role assignment history prevents deletion; disable the role instead.':
     'Vai trò đã có lịch sử gán cho người dùng nên không thể xóa vĩnh viễn; vui lòng dùng thao tác Vô hiệu hóa.',
   'cannot activate department while parent department is inactive.':

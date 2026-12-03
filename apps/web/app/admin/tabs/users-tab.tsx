@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import { ClassificationBadge } from '@/components/classification-badge';
 import { Badge } from '@/components/ui/badge';
-import { formatUserStatusLabel } from '@/lib/ui-labels';
+import { formatSafeDateVi, formatUserStatusLabel } from '@/lib/ui-labels';
 import { Card, CardContent } from '@/components/ui/card';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { InteractiveHoverButton } from '@/components/ui/interactive-hover-button';
@@ -37,9 +37,12 @@ import {
   filterAndSortUsers,
   hasActiveUserFilters,
   isNonDefaultUserQuery,
+  isTempBruteForceLocked,
+  mergeServerUserFilterFacets,
   resolveUserDepartmentName,
   toggleUserSort,
   UNASSIGNED_DEPARTMENT_LABEL,
+  type ServerUserFilterFacets,
   type UserListQueryState,
   type UserSortField,
 } from '../users-query';
@@ -53,6 +56,7 @@ interface UsersTabProps {
   usersPage?: number | undefined;
   usersTotalPages?: number | undefined;
   usersTotal?: number | null | undefined;
+  usersFacets?: ServerUserFilterFacets | null | undefined;
   usersTruncated?: boolean | undefined;
   isLoadingUsers?: boolean | undefined;
   onUsersPageChange?: ((page: number) => void) | undefined;
@@ -78,6 +82,7 @@ export function UsersTab({
   usersPage,
   usersTotalPages,
   usersTotal,
+  usersFacets,
   usersTruncated = false,
   isLoadingUsers = false,
   onUsersPageChange,
@@ -102,10 +107,16 @@ export function UsersTab({
 
   const isServerPaged = typeof onUsersPageChange === 'function' && typeof usersPage === 'number';
   const departmentNamesById = useMemo(() => buildDepartmentNameMap(departments), [departments]);
-  const facets = useMemo(() => computeUserFilterFacets(users, departments), [users, departments]);
+  const facets = useMemo(
+    () =>
+      isServerPaged && usersFacets
+        ? mergeServerUserFilterFacets(usersFacets, departments)
+        : computeUserFilterFacets(users, departments),
+    [isServerPaged, usersFacets, users, departments],
+  );
   const displayedUsers = useMemo(
-    () => filterAndSortUsers(users, departments, query),
-    [users, departments, query],
+    () => (isServerPaged ? users : filterAndSortUsers(users, departments, query)),
+    [isServerPaged, users, departments, query],
   );
 
   const totalPages = isServerPaged
@@ -193,18 +204,37 @@ export function UsersTab({
     }
   }
 
-  function getUserStatusVariant(status: UserRow['status']) {
+  function getUserStatusVariant(status: UserRow['status'], isTempLocked = false) {
+    if (isTempLocked) return 'warning' as const;
     if (status === 'ACTIVE') return 'success' as const;
     if (status === 'LOCKED') return 'warning' as const;
     if (status === 'PENDING') return 'info' as const;
     return 'destructive' as const;
   }
 
+  function renderUserStatusBadge(u: UserRow) {
+    const isTempLocked = isTempBruteForceLocked(u);
+    if (isTempLocked) {
+      const lockedUntilTitle = u.lockedUntil
+        ? `Khóa tự động do đăng nhập sai nhiều lần đến ${formatSafeDateVi(u.lockedUntil, { includeTime: true })}`
+        : 'Tạm khóa tự động do đăng nhập sai nhiều lần';
+      return (
+        <Badge variant="warning" title={lockedUntilTitle}>
+          Tạm khóa (Brute-force)
+        </Badge>
+      );
+    }
+    return (
+      <Badge variant={getUserStatusVariant(u.status)}>{formatUserStatusLabel(u.status)}</Badge>
+    );
+  }
+
   function renderUserActions(u: UserRow, isMobile: boolean) {
     const isSelf = Boolean(currentUserId && u.id === currentUserId);
     const normalizedStatus = u.status.trim().toUpperCase();
+    const isTempLocked = isTempBruteForceLocked(u);
     const canLock = !isSelf && normalizedStatus === 'ACTIVE';
-    const canUnlock = normalizedStatus === 'LOCKED';
+    const canUnlock = normalizedStatus === 'LOCKED' || isTempLocked;
     const canReactivate = normalizedStatus === 'DISABLED' || normalizedStatus === 'PENDING';
     const canDisable = !isSelf && normalizedStatus !== 'DISABLED';
     const btnVariant = isMobile ? ('secondary' as const) : ('ghost' as const);
@@ -219,14 +249,16 @@ export function UsersTab({
           onClick={() => onOpenEditUser(u)}
           className={isMobile ? 'w-full' : undefined}
         />
-        <InteractiveHoverButton
-          variant="secondary"
-          size="sm"
-          text="Thẩm quyền"
-          icon={<ShieldCheck size={16} strokeWidth={1.75} aria-hidden="true" />}
-          onClick={() => onOpenUpdateClearance(u)}
-          className={isMobile ? 'w-full' : undefined}
-        />
+        {!isSelf && (
+          <InteractiveHoverButton
+            variant="secondary"
+            size="sm"
+            text="Thẩm quyền"
+            icon={<ShieldCheck size={16} strokeWidth={1.75} aria-hidden="true" />}
+            onClick={() => onOpenUpdateClearance(u)}
+            className={isMobile ? 'w-full' : undefined}
+          />
+        )}
         <InteractiveHoverButton
           variant="secondary"
           size="sm"
@@ -296,7 +328,10 @@ export function UsersTab({
         <UsersFilterBar
           totalLoadedCount={users.length}
           serverTotalCount={usersTotal}
-          displayedCount={displayedUsers.length}
+          totalVisibleCount={isServerPaged ? (usersFacets?.totalVisible ?? null) : null}
+          displayedCount={
+            isServerPaged ? (usersTotal ?? displayedUsers.length) : displayedUsers.length
+          }
           filtersActive={filtersActive}
           canResetQuery={canResetQuery}
           facets={facets}
@@ -351,9 +386,7 @@ export function UsersTab({
                             <span>CHƯA CẤP · Cấp 0</span>
                           </span>
                         )}
-                        <Badge variant={getUserStatusVariant(u.status)}>
-                          {formatUserStatusLabel(u.status)}
-                        </Badge>
+                        {renderUserStatusBadge(u)}
                       </div>
                       <div className="space-y-0.5 min-w-0">
                         <h3 className="text-sm font-semibold text-[#222222] leading-snug break-words">
@@ -480,9 +513,7 @@ export function UsersTab({
                             )}
                           </TableCell>
                           <TableCell className="whitespace-nowrap">
-                            <Badge variant={getUserStatusVariant(u.status)}>
-                              {formatUserStatusLabel(u.status)}
-                            </Badge>
+                            {renderUserStatusBadge(u)}
                           </TableCell>
                           <TableCell className="text-right">
                             <div className="ml-auto flex flex-wrap items-center justify-end gap-1 min-w-[215px] max-w-[300px] 2xl:max-w-none">

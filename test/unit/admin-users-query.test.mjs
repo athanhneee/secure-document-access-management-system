@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   computeUserFilterFacets,
   DEFAULT_USER_LIST_QUERY,
@@ -7,9 +10,15 @@ import {
   formatUserSortOption,
   hasActiveUserFilters,
   isNonDefaultUserQuery,
+  isTempBruteForceLocked,
+  matchesUserActionFilter,
   parseUserSortOption,
   toggleUserSort,
 } from '../../apps/web/app/admin/users-query.ts';
+import { applyOptimisticUserStatus } from '../../apps/web/lib/optimistic-state.ts';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const webRoot = path.resolve(__dirname, '../../apps/web');
 
 const DEPARTMENTS = Object.freeze([
   Object.freeze({ id: '3', name: 'Phòng An toàn thông tin' }),
@@ -297,5 +306,111 @@ describe('Admin Users Filtering & Deterministic Sorting (users-query)', () => {
       searchSecret.map((u) => u.username),
       ['qa.auditor'],
     );
+  });
+
+  it('BUG-09: detects temporary brute-force locked ACTIVE accounts, counts them under LOCKED/UNLOCK, and clears lockedUntil optimistically', () => {
+    const futureLockIso = new Date(Date.now() + 10 * 60_000).toISOString();
+    const expiredLockIso = new Date(Date.now() - 60_000).toISOString();
+
+    assert.equal(isTempBruteForceLocked({ status: 'ACTIVE', lockedUntil: futureLockIso }), true);
+    assert.equal(isTempBruteForceLocked({ status: 'ACTIVE', lockedUntil: expiredLockIso }), false);
+    assert.equal(isTempBruteForceLocked({ status: 'ACTIVE', lockedUntil: null }), false);
+    assert.equal(isTempBruteForceLocked({ status: 'LOCKED', lockedUntil: futureLockIso }), false);
+    assert.equal(isTempBruteForceLocked({ status: 'DISABLED', lockedUntil: futureLockIso }), false);
+
+    assert.equal(matchesUserActionFilter('ACTIVE', 'UNLOCK', futureLockIso), true);
+    assert.equal(matchesUserActionFilter('ACTIVE', 'UNLOCK', expiredLockIso), false);
+    assert.equal(matchesUserActionFilter('ACTIVE', 'UNLOCK', null), false);
+    assert.equal(matchesUserActionFilter('ACTIVE', 'UNLOCK'), false);
+
+    const usersWithTempLock = [
+      ...USERS,
+      {
+        id: '16',
+        username: 'victim.bruteforce',
+        fullName: 'Nạn Nhân Brute Force',
+        email: 'victim.bruteforce@corp.internal',
+        employeeCode: 'QA-VIC-001',
+        status: 'ACTIVE',
+        departmentId: '2',
+        lockedUntil: futureLockIso,
+      },
+      {
+        id: '17',
+        username: 'recovered.user',
+        fullName: 'Người Dùng Hết Khóa Tạm',
+        email: 'recovered.user@corp.internal',
+        employeeCode: 'QA-REC-001',
+        status: 'ACTIVE',
+        departmentId: '2',
+        lockedUntil: expiredLockIso,
+      },
+    ];
+
+    const facets = computeUserFilterFacets(usersWithTempLock, DEPARTMENTS);
+    assert.deepEqual(facets.statusCounts, {
+      ACTIVE: 4, // 3 original ACTIVE + 1 expired temp-lock (active again)
+      LOCKED: 2, // 1 hard LOCKED + 1 temp brute-force locked
+      DISABLED: 2,
+      PENDING: 0,
+    });
+    assert.equal(facets.actionCounts.UNLOCK, 2);
+
+    const lockedFiltered = filterAndSortUsers(usersWithTempLock, DEPARTMENTS, {
+      ...DEFAULT_USER_LIST_QUERY,
+      statusFilter: 'LOCKED',
+    });
+    assert.deepEqual(lockedFiltered.map((u) => u.username).sort(), [
+      'qa.locked',
+      'victim.bruteforce',
+    ]);
+
+    const unlockFiltered = filterAndSortUsers(usersWithTempLock, DEPARTMENTS, {
+      ...DEFAULT_USER_LIST_QUERY,
+      actionFilter: 'UNLOCK',
+    });
+    assert.deepEqual(unlockFiltered.map((u) => u.username).sort(), [
+      'qa.locked',
+      'victim.bruteforce',
+    ]);
+
+    const activeFiltered = filterAndSortUsers(usersWithTempLock, DEPARTMENTS, {
+      ...DEFAULT_USER_LIST_QUERY,
+      statusFilter: 'ACTIVE',
+    });
+    assert.equal(
+      activeFiltered.some((u) => u.username === 'victim.bruteforce'),
+      false,
+      'Temp-locked user should not appear under normal ACTIVE filter',
+    );
+    assert.equal(
+      activeFiltered.some((u) => u.username === 'recovered.user'),
+      true,
+      'Expired temp-locked user must return to ACTIVE filter automatically',
+    );
+
+    const optimisticUnlocked = applyOptimisticUserStatus(
+      [
+        { id: '16', status: 'ACTIVE', version: 2, lockedUntil: futureLockIso },
+        { id: '17', status: 'ACTIVE', version: 1 },
+      ],
+      '16',
+      'unlock',
+    );
+    assert.deepEqual(optimisticUnlocked[0], {
+      id: '16',
+      status: 'ACTIVE',
+      version: 3,
+      lockedUntil: null,
+    });
+    assert.deepEqual(optimisticUnlocked[1], {
+      id: '17',
+      status: 'ACTIVE',
+      version: 1,
+    });
+
+    const usersTabSrc = fs.readFileSync(path.join(webRoot, 'app/admin/tabs/users-tab.tsx'), 'utf8');
+    assert.match(usersTabSrc, /isTempBruteForceLocked/);
+    assert.match(usersTabSrc, /Tạm khóa \(Brute-force\)/);
   });
 });

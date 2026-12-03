@@ -119,6 +119,7 @@ interface AdminModalsProps {
   modals: AdminModalState;
   currentUserId?: string | undefined;
   hasGlobalUserManage?: boolean | undefined;
+  hasGlobalDepartmentManage?: boolean | undefined;
   userManageDepartmentIds?: readonly string[] | undefined;
   departments: DepartmentRow[];
   clearanceOptions: ClearanceOptionRow[];
@@ -135,6 +136,7 @@ export function AdminModals({
   modals,
   currentUserId,
   hasGlobalUserManage,
+  hasGlobalDepartmentManage,
   userManageDepartmentIds,
   departments,
   clearanceOptions,
@@ -171,6 +173,7 @@ export function AdminModals({
           }
         }}
         user={modals.selectedUserForEdit}
+        currentUserId={currentUserId}
         departments={departments}
         clearanceOptions={clearanceOptions}
         onClearError={onClearError}
@@ -205,6 +208,7 @@ export function AdminModals({
         }}
         department={modals.selectedDepartment}
         departments={departments}
+        hasGlobalDepartmentManage={hasGlobalDepartmentManage}
         onClearError={onClearError}
         onSuccess={(msg) => onSuccess(msg, 'departments')}
         onError={onError}

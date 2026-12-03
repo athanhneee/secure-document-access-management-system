@@ -77,10 +77,24 @@ const ListUsersQuerySchema = z
       emptyQueryToUndefined,
       z.enum(['ACTIVE', 'LOCKED', 'DISABLED', 'PENDING']).optional(),
     ),
+    action: z.preprocess(
+      emptyQueryToUndefined,
+      z.enum(['DISABLE', 'LOCK', 'UNLOCK', 'REACTIVATE']).optional(),
+    ),
+    sortField: z.preprocess(
+      emptyQueryToUndefined,
+      z.enum(['status', 'department', 'clearance', 'action', 'fullName', 'email']).optional(),
+    ),
+    sortDir: z.preprocess(emptyQueryToUndefined, z.enum(['asc', 'desc']).optional()),
     departmentId: z.preprocess(
       emptyQueryToUndefined,
       z.union([z.literal('UNASSIGNED'), PositiveBigIntSchema]).optional(),
     ),
+  })
+  .strict();
+const LookupUsersQuerySchema = z
+  .object({
+    capability: z.preprocess(emptyQueryToUndefined, z.enum(['DOCUMENT_MANAGE']).optional()),
   })
   .strict();
 
@@ -103,8 +117,9 @@ export class UsersController {
     { resource: 'DOCUMENT', action: 'MANAGE' },
     { resource: 'USER', action: 'MANAGE' },
   ])
-  lookup(@Req() request: FastifyRequest) {
-    return this.users.lookup(this.principal(request));
+  lookup(@Req() request: FastifyRequest, @Query() query?: unknown) {
+    const parsedQuery = query !== undefined ? LookupUsersQuerySchema.parse(query) : undefined;
+    return this.users.lookup(this.principal(request), parsedQuery?.capability);
   }
 
   @Get('clearance-options')

@@ -437,19 +437,29 @@ export async function executeChangeUserStatus(params: {
         targetUserId: id,
         now,
       });
-      // Thuật toán: Máy trạng thái hữu hạn chuyển đổi trạng thái tài khoản tường minh (Explicit User Status State Machine, BUG-105):
+      // Thuật toán: Máy trạng thái hữu hạn chuyển đổi trạng thái tài khoản tường minh (Explicit User Status State Machine, BUG-105 & BUG-09):
       // - LOCKED: chỉ cho phép từ ACTIVE (chặn lách DISABLED -> LOCKED -> ACTIVE xóa mất disabled_at và chặn khóa PENDING).
-      // - USER_UNLOCKED: chỉ cho phép từ LOCKED (chặn mở khóa PENDING hoặc DISABLED).
+      // - USER_UNLOCKED: cho phép từ LOCKED hoặc tài khoản ACTIVE đang bị tạm khóa tự động do brute-force (`locked_until > now`), đặt lại `locked_until = null` và `failed_login_count = 0`.
       // - USER_REACTIVATED: chỉ cho phép từ DISABLED hoặc PENDING (xóa sạch disabled_at, locked_until, failed_login_count).
       // - DISABLED: từ chối lặp vô hiệu hóa tài khoản đã DISABLED bằng 409 ConflictException.
+      const isTempBruteForceLocked =
+        before.status === 'ACTIVE' &&
+        before.locked_until !== null &&
+        before.locked_until !== undefined &&
+        before.locked_until > now;
       if (status === 'LOCKED' && before.status !== 'ACTIVE') {
         throw new ConflictException(
           `Cannot lock account in ${before.status} status; only ACTIVE accounts can be locked.`,
         );
       }
-      if (status === 'ACTIVE' && !allowDisabledReactivation && before.status !== 'LOCKED') {
+      if (
+        status === 'ACTIVE' &&
+        !allowDisabledReactivation &&
+        before.status !== 'LOCKED' &&
+        !isTempBruteForceLocked
+      ) {
         throw new ConflictException(
-          `Cannot unlock account in ${before.status} status; only LOCKED accounts can be unlocked.`,
+          `Cannot unlock account in ${before.status} status; only LOCKED or temporarily brute-force locked accounts can be unlocked.`,
         );
       }
       if (

@@ -20,11 +20,23 @@ const USER_ACTION_TO_STATUS: Record<OptimisticUserAction, string> = {
  * Độ phức tạp: Thời gian `O(N)`, không gian `O(N)` theo số lượng tài khoản hiển thị.
  */
 export function applyOptimisticUserStatus<
-  T extends { id: string; status: string; version: number },
+  T extends {
+    id: string;
+    status: string;
+    version: number;
+    lockedUntil?: string | null | undefined;
+  },
 >(users: readonly T[], userId: string, action: OptimisticUserAction): T[] {
   const nextStatus = USER_ACTION_TO_STATUS[action];
   return users.map((user) =>
-    user.id === userId ? { ...user, status: nextStatus, version: user.version + 1 } : user,
+    user.id === userId
+      ? {
+          ...user,
+          status: nextStatus,
+          ...('lockedUntil' in user ? { lockedUntil: null } : {}),
+          version: user.version + 1,
+        }
+      : user,
   );
 }
 

@@ -26,7 +26,7 @@ import type {
   UserRow,
   WatermarkConfigRow,
 } from '../types';
-import type { UserListQueryState } from '../users-query';
+import type { ServerUserFilterFacets, UserListQueryState } from '../users-query';
 import { useAdminMutations } from './use-admin-mutations';
 import { useWatermarkSettings } from './use-watermark-settings';
 
@@ -39,6 +39,7 @@ interface UsersListResponse {
   pageSize?: number;
   totalPages?: number;
   truncated?: boolean;
+  facets?: ServerUserFilterFacets;
 }
 
 function isAbortErr(err: unknown): boolean {
@@ -62,14 +63,16 @@ function buildUsersEndpoint(query: UserListQueryState | undefined, page: number)
     }
     if (query.statusFilter !== 'ALL') {
       params.set('status', query.statusFilter);
-    } else if (query.actionFilter === 'LOCK') {
-      params.set('status', 'ACTIVE');
-    } else if (query.actionFilter === 'UNLOCK') {
-      params.set('status', 'LOCKED');
+    }
+    // BUG-20: Gửi đầy đủ `action`, `sortField`, `sortDir` lên máy chủ để lọc & sắp xếp xuyên suốt mọi trang (> 20 người dùng).
+    if (query.actionFilter !== 'ALL') {
+      params.set('action', query.actionFilter);
     }
     if (query.departmentFilter !== 'ALL') {
       params.set('departmentId', query.departmentFilter);
     }
+    params.set('sortField', query.sortField);
+    params.set('sortDir', query.sortDirection);
   }
   return `/users?${params.toString()}`;
 }
@@ -123,6 +126,7 @@ export function useAdminData(
   const [usersPage, setUsersPageState] = useState(1);
   const [usersTotalPages, setUsersTotalPages] = useState(1);
   const [usersTotal, setUsersTotal] = useState<number | null>(null);
+  const [usersFacets, setUsersFacets] = useState<ServerUserFilterFacets | null>(null);
   const [usersTruncated, setUsersTruncated] = useState(false);
   const [isLoadingUsers, setIsLoadingUsers] = useState(false);
   const [debouncedUserSearch, setDebouncedUserSearch] = useState(userQuery?.searchQuery ?? '');
@@ -284,6 +288,9 @@ export function useAdminData(
             setUsersTotal(resolvedTotal);
             setUsersTotalPages(resolvedTotalPages);
             setUsersTruncated(Boolean(usersRes.value.truncated));
+            if (usersRes.value.facets) {
+              setUsersFacets(usersRes.value.facets);
+            }
             if (targetPage > resolvedTotalPages) {
               usersPageRef.current = resolvedTotalPages;
               setUsersPageState(resolvedTotalPages);
@@ -604,6 +611,8 @@ export function useAdminData(
     userQuery?.statusFilter,
     userQuery?.departmentFilter,
     userQuery?.actionFilter,
+    userQuery?.sortField,
+    userQuery?.sortDirection,
     loadTab,
   ]);
 
@@ -639,6 +648,7 @@ export function useAdminData(
     setUsersPage,
     usersTotalPages,
     usersTotal,
+    usersFacets,
     usersTruncated,
     isLoadingUsers,
     clearanceOptions,

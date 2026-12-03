@@ -7,6 +7,7 @@ strictPeerDependencies: true
 blockExoticSubdeps: true
 minimumReleaseAge: 10080
 minimumReleaseAgeExclude:
+  - cross-spawn@7.1.2
   - fastify@5.12.8
 trustPolicy: no-downgrade
 trustPolicyExclude:
@@ -14,8 +15,9 @@ trustPolicyExclude:
 peerDependencyRules:
   allowedVersions:
     typescript: '7'
-# CONFLICT-RESOLVED: Nâng cấp overrides trong pnpm-workspace.yaml (chuẩn pnpm v12 thay cho pnpm.overrides trong package.json) để vá triệt để 14 lỗ hổng Moderate và 5 Low trên fastify, fast-uri, uuid và nodemailer.
+# CONFLICT-RESOLVED: Nâng cấp overrides trong pnpm-workspace.yaml (chuẩn pnpm v12 thay cho pnpm.overrides trong package.json) để vá triệt để lỗ hổng bảo mật trên cross-spawn, fastify, fast-uri, uuid và nodemailer.
 overrides:
+  cross-spawn@>=7.0.0 <7.1.2: 7.1.2
   deepmerge-ts: 8.0.0
   effect@<=3.22.0: 3.22.1
   fast-uri@>=3.0.0 <3.1.9: 3.1.9

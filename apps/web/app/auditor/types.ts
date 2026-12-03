@@ -71,10 +71,14 @@ export interface AuditViolationDto {
   message: string;
 }
 
+export type AuditVerificationMode = 'FULL' | 'INCREMENTAL';
+
 export interface PartitionVerificationResult {
   partition: string;
   valid: boolean;
   totalChecked: number;
+  skippedBeforeAnchor?: number | undefined;
+  verificationMode?: AuditVerificationMode | undefined;
   anchorsChecked: number;
   resumedFromAnchorSequence?: string | undefined;
   violations: AuditViolationDto[];
@@ -92,8 +96,11 @@ export type VerifyHashChainResponse =
 export interface ChainVerificationReport {
   isChainValid: boolean;
   totalEntriesChecked: number;
+  totalSkippedBeforeAnchor: number;
   totalAnchorsChecked: number;
+  verificationMode: AuditVerificationMode;
   resumedFromAnchors: boolean;
+  resumedAnchorLabels: string[];
   partitions: PartitionVerificationResult[];
   brokenSequences: string[];
   verifiedAt: string;

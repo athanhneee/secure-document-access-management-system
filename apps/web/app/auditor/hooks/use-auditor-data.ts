@@ -6,7 +6,9 @@ import { useAuth } from '@/lib/auth-context';
 import {
   aggregatePartitionVerifications,
   buildAuditLogsQueryParams,
+  buildVerifyHashChainEndpoint,
   extractAuditorPagination,
+  formatAuditVerificationModeLabel,
   isInvalidDateRange,
   mergeExportJobHistory,
   normalizeAuditLogDtos,
@@ -19,6 +21,7 @@ import type {
   AuditLogsPaginatedResponse,
   AuditorErrorSource,
   AuditTrailFilters,
+  AuditVerificationMode,
   ChainVerificationReport,
   ExportFormat,
   ExportJobItem,
@@ -53,6 +56,7 @@ export function useAuditorData() {
     null,
   );
   const [verifyPartition, setVerifyPartition] = useState<string>('ALL');
+  const [verifyMode, setVerifyMode] = useState<AuditVerificationMode>('FULL');
 
   const [isLoading, setIsLoading] = useState(true);
   const [downloadingJobId, setDownloadingJobId] = useState<string | null>(null);
@@ -430,19 +434,21 @@ export function useAuditorData() {
     };
   }, [canViewAuditLogs, dateRangeError, fetchAuditLogs, page, reportError]);
 
-  useExportJobsPolling(exportJobs, setExportJobs, canExportReports);
+  const { stalledPendingWarning: exportStalledWarning } = useExportJobsPolling(
+    exportJobs,
+    setExportJobs,
+    canExportReports,
+  );
 
   const verifyHashChain = useCallback(
-    async (partitionOverride?: string) => {
+    async (partitionOverride?: string, modeOverride?: AuditVerificationMode) => {
       const targetPartition = partitionOverride ?? verifyPartition;
+      const targetMode = modeOverride ?? verifyMode;
       setIsVerifyingChain(true);
       setMessageState(null);
       setErrorMessageState(null);
       try {
-        const endpoint =
-          targetPartition && targetPartition !== 'ALL'
-            ? `/audit-logs/verify?chainPartition=${encodeURIComponent(targetPartition)}`
-            : '/audit-logs/verify';
+        const endpoint = buildVerifyHashChainEndpoint(targetPartition, targetMode);
         const res = await apiClient<VerifyHashChainResponse>(endpoint);
         const { report, partitionCount, violationCount } = aggregatePartitionVerifications(res);
         setVerificationReport(report);
@@ -453,10 +459,15 @@ export function useAuditorData() {
         }
 
         if (report.isChainValid) {
+          const modeLabel = formatAuditVerificationModeLabel(report);
+          const skippedSuffix =
+            report.totalSkippedBeforeAnchor > 0
+              ? `, bỏ qua ${report.totalSkippedBeforeAnchor} bản ghi trước điểm neo`
+              : '';
           setMessage(
             report.totalEntriesChecked === 0
               ? 'Chưa có bản ghi nhật ký kiểm toán nào để kiểm tra.'
-              : `Đã hoàn tất kiểm tra tính toàn vẹn trên ${partitionCount} phân vùng (${report.chainPartition}): Toàn vẹn, không phát hiện sai lệch (${report.totalEntriesChecked} bản ghi, ${report.totalAnchorsChecked} điểm neo).`,
+              : `Đã hoàn tất kiểm tra tính toàn vẹn trên ${partitionCount} phân vùng (${report.chainPartition}) · Chế độ: ${modeLabel} (${report.totalEntriesChecked} bản ghi đã đối soát, ${report.totalAnchorsChecked} điểm neo${skippedSuffix}).`,
           );
         } else {
           reportError(`Phát hiện sai lệch tính toàn vẹn tại ${violationCount} vị trí.`, 'verify');
@@ -472,7 +483,7 @@ export function useAuditorData() {
         setIsVerifyingChain(false);
       }
     },
-    [canViewAuditLogs, fetchAnchors, reportError, setMessage, verifyPartition],
+    [canViewAuditLogs, fetchAnchors, reportError, setMessage, verifyMode, verifyPartition],
   );
 
   const downloadExport = useCallback(
@@ -559,9 +570,12 @@ export function useAuditorData() {
     totalLogs,
     anchors,
     exportJobs,
+    exportStalledWarning,
     verificationReport,
     verifyPartition,
     setVerifyPartition,
+    verifyMode,
+    setVerifyMode,
     isLoading,
     downloadingJobId,
     message,

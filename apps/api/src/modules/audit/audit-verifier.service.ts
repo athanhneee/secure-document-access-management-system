@@ -7,6 +7,7 @@
 import { Injectable, Logger, Optional } from '@nestjs/common';
 import { getDatabaseClient } from '@sda/database';
 import { AppErrorCode } from '@sda/contracts';
+import { RealtimeEventsService } from '../realtime/realtime-events.service.js';
 import { AuditWriterService } from './audit-writer.service.js';
 import { fetchPartitionAnchors, verifyPartitionAnchors } from './audit-anchor-verifier.js';
 import { raiseAuditIntegrityAlert } from './audit-alert-escalator.js';
@@ -48,6 +49,7 @@ export class AuditVerifierService {
   constructor(
     private readonly writerService: AuditWriterService,
     @Optional() databaseClient?: PrismaClient,
+    @Optional() private readonly realtime?: RealtimeEventsService,
   ) {
     try {
       this.database = databaseClient ?? getDatabaseClient();
@@ -201,7 +203,13 @@ export class AuditVerifierService {
 
     const alertId =
       uniqueViolations.length > 0
-        ? await raiseAuditIntegrityAlert(this.database, this.logger, partition, uniqueViolations)
+        ? await raiseAuditIntegrityAlert(
+            this.database,
+            this.logger,
+            partition,
+            uniqueViolations,
+            this.realtime,
+          )
         : undefined;
 
     return {

@@ -118,9 +118,12 @@ function AuditorWorkspaceContent() {
     totalLogs,
     anchors,
     exportJobs,
+    exportStalledWarning,
     verificationReport,
     verifyPartition,
     setVerifyPartition,
+    verifyMode,
+    setVerifyMode,
     isLoading,
     downloadingJobId,
     message,
@@ -399,8 +402,10 @@ function AuditorWorkspaceContent() {
                   verificationReport={verificationReport}
                   anchors={anchors}
                   verifyPartition={verifyPartition}
+                  verifyMode={verifyMode}
                   isVerifyingChain={isVerifyingChain}
                   onVerifyPartitionChange={setVerifyPartition}
+                  onVerifyModeChange={setVerifyMode}
                   onVerifyHashChain={() => verifyHashChain()}
                 />
               </TabsContent>
@@ -412,6 +417,7 @@ function AuditorWorkspaceContent() {
                   exportJobs={exportJobs}
                   canExport={canExportReports}
                   downloadingJobId={downloadingJobId}
+                  stalledWarning={exportStalledWarning}
                   onOpenExportModal={handleOpenExportModal}
                   onDownloadExport={downloadExport}
                 />

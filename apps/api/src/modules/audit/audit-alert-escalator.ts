@@ -6,6 +6,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Logger } from '@nestjs/common';
 import type { getDatabaseClient } from '@sda/database';
+import type { RealtimeEventsService } from '../realtime/realtime-events.service.js';
 import type { AuditViolation } from './audit-verifier.service.js';
 
 type PrismaClient = ReturnType<typeof getDatabaseClient>;
@@ -36,6 +37,7 @@ export async function raiseAuditIntegrityAlert(
   logger: Logger,
   partition: string,
   violations: AuditViolation[],
+  realtime?: RealtimeEventsService,
 ): Promise<string> {
   const alertId = randomUUID();
   const primaryViolation = violations[0]!;
@@ -53,6 +55,8 @@ export async function raiseAuditIntegrityAlert(
   }
 
   let resolvedAlertId: string = alertId;
+  let createdNewAlert = false;
+  let resolvedSeverity = 'CRITICAL';
   await database.$transaction(async (tx) => {
     // CONFLICT-RESOLVED: Đọc cấu hình severity & cooldown_minutes từ detection_rule_configs cho Quy tắc #6 AUDIT_INTEGRITY_COMPROMISED (N04).
     const ruleCfg =
@@ -62,6 +66,7 @@ export async function raiseAuditIntegrityAlert(
             .catch(() => null)
         : null;
     const effectiveSeverity = ruleCfg?.severity ?? 'CRITICAL';
+    resolvedSeverity = effectiveSeverity;
     const cooldownMinutes = ruleCfg?.cooldown_minutes ?? 15;
     const cooldownStart = new Date(Date.now() - cooldownMinutes * 60_000);
 
@@ -103,6 +108,7 @@ export async function raiseAuditIntegrityAlert(
         }),
       },
     });
+    createdNewAlert = true;
 
     if (primaryViolation.logId) {
       await tx.alertAuditLink.create({
@@ -113,6 +119,24 @@ export async function raiseAuditIntegrityAlert(
       });
     }
   });
+
+  // BUG-18: Đẩy ngay SSE SECURITY_ALERT_UPDATED tới màn hình SOC khi phát hiện giả mạo nhật ký kiểm toán.
+  if (createdNewAlert && realtime) {
+    realtime.publish({
+      type: 'SECURITY_ALERT_UPDATED',
+      targetRoles: ['SECURITY_OFFICER'],
+      payload: {
+        id: resolvedAlertId,
+        alertId: resolvedAlertId,
+        alertType: 'AUDIT_INTEGRITY_COMPROMISED',
+        severity: resolvedSeverity,
+        partition,
+        status: 'OPEN',
+        action: 'CREATED',
+        isSystemGlobal: true,
+      },
+    });
+  }
 
   return resolvedAlertId;
 }

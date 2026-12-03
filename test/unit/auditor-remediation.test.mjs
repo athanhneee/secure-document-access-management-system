@@ -24,11 +24,19 @@ const {
   aggregatePartitionVerifications,
   buildAuditLogsQueryParams,
   buildExportFilterParamsFromAuditFilters,
+  buildVerifyHashChainEndpoint,
+  findStalledPendingExportJobs,
+  formatAuditVerificationModeLabel,
   formatByteSizeVi,
+  formatStalledPendingWarning,
   isInvalidDateRange,
+  MAX_PENDING_POLL_WINDOW_MS,
   mergeExportJobHistory,
+  PENDING_EXPORT_WARNING_THRESHOLD_MS,
   toLocalDayBoundaryIso,
 } = await import('../../apps/web/app/auditor/helpers.ts');
+const { buildSocAuditVerifyEndpoint, formatSocVerifyEntryModeLabel } =
+  await import('../../apps/web/app/security/helpers.ts');
 const {
   formatAuditActionLabel,
   formatAuditObjectTypeLabel,
@@ -133,6 +141,8 @@ describe('Auditor Helpers — Timezone Bounds, Filter Propagation, Export Histor
         partition: 'AUTH',
         valid: false,
         totalChecked: 12,
+        skippedBeforeAnchor: 9,
+        verificationMode: 'INCREMENTAL',
         anchorsChecked: 2,
         resumedFromAnchorSequence: '10',
         violations: [
@@ -148,14 +158,19 @@ describe('Auditor Helpers — Timezone Bounds, Filter Propagation, Export Histor
         partition: 'DOCUMENT',
         valid: true,
         totalChecked: 8,
+        skippedBeforeAnchor: 0,
+        verificationMode: 'FULL',
         anchorsChecked: 1,
         violations: [],
       },
     });
     assert.equal(multi.report.isChainValid, false);
     assert.equal(multi.report.totalEntriesChecked, 20);
+    assert.equal(multi.report.totalSkippedBeforeAnchor, 9);
     assert.equal(multi.report.totalAnchorsChecked, 3);
     assert.equal(multi.report.resumedFromAnchors, true);
+    assert.equal(multi.report.verificationMode, 'INCREMENTAL');
+    assert.match(formatAuditVerificationModeLabel(multi.report), /Quét từ điểm neo.*#10/);
     assert.equal(multi.violationCount, 1);
     assert.ok(multi.report.brokenSequences[0].includes('#11'));
     assert.ok(multi.report.brokenSequences[0].includes('Xác thực'));
@@ -164,13 +179,54 @@ describe('Auditor Helpers — Timezone Bounds, Filter Propagation, Export Histor
       partition: 'AUDIT',
       valid: true,
       totalChecked: 5,
+      skippedBeforeAnchor: 0,
+      verificationMode: 'FULL',
       anchorsChecked: 1,
       violations: [],
     });
     assert.equal(single.partitionCount, 1);
     assert.equal(single.report.isChainValid, true);
     assert.equal(single.report.totalEntriesChecked, 5);
+    assert.equal(single.report.totalSkippedBeforeAnchor, 0);
+    assert.equal(single.report.verificationMode, 'FULL');
+    assert.equal(formatAuditVerificationModeLabel(single.report), 'Quét toàn phần');
     assert.equal(single.report.chainPartition, 'Kiểm toán & xuất báo cáo');
+
+    const singleIncremental = aggregatePartitionVerifications({
+      partition: 'AUTH',
+      valid: true,
+      totalChecked: 2,
+      skippedBeforeAnchor: 4,
+      verificationMode: 'INCREMENTAL',
+      anchorsChecked: 1,
+      resumedFromAnchorSequence: '5',
+      violations: [],
+    });
+    assert.equal(singleIncremental.report.totalSkippedBeforeAnchor, 4);
+    assert.equal(formatAuditVerificationModeLabel(singleIncremental.report), 'Quét từ điểm neo #5');
+
+    assert.equal(buildVerifyHashChainEndpoint('ALL'), '/audit-logs/verify?fullScan=true');
+    assert.equal(buildVerifyHashChainEndpoint('ALL', 'FULL'), '/audit-logs/verify?fullScan=true');
+    assert.equal(
+      buildVerifyHashChainEndpoint('AUTH', 'FULL'),
+      '/audit-logs/verify?chainPartition=AUTH&fullScan=true',
+    );
+    assert.equal(
+      buildVerifyHashChainEndpoint('AUTH', 'INCREMENTAL'),
+      '/audit-logs/verify?chainPartition=AUTH&fullScan=false',
+    );
+
+    assert.equal(buildSocAuditVerifyEndpoint(), '/audit-logs/verify?fullScan=true');
+    assert.equal(buildSocAuditVerifyEndpoint('FULL'), '/audit-logs/verify?fullScan=true');
+    assert.equal(buildSocAuditVerifyEndpoint('INCREMENTAL'), '/audit-logs/verify?fullScan=false');
+    assert.equal(formatSocVerifyEntryModeLabel({ verificationMode: 'FULL' }), 'Quét toàn phần');
+    assert.equal(
+      formatSocVerifyEntryModeLabel({
+        verificationMode: 'INCREMENTAL',
+        resumedFromAnchorSequence: '12',
+      }),
+      'Quét từ điểm neo #12',
+    );
 
     assert.equal(formatByteSizeVi(512), '512 B');
     assert.equal(formatByteSizeVi(2048), '2.0 KB');
@@ -404,14 +460,90 @@ describe('Auditor Security, Accessibility (WCAG 2.1 AA), Mobile 375px & Design S
     assert.match(detailModal, /isGenesisEntry/);
     assert.match(detailModal, /aria-label="Sao chép mã truy vết"/);
 
-    // Chain integrity tab supports partition select, anchors table & JSON download
+    // Chain integrity tab supports partition select, fullScan mode select, skippedBeforeAnchor display, anchors table & JSON download
     assert.match(chainTab, /auditor-verify-partition/);
+    assert.match(chainTab, /auditor-verify-mode/);
     assert.match(chainTab, /downloadVerificationReportJson/);
     assert.match(chainTab, /totalAnchorsChecked/);
+    assert.match(chainTab, /totalSkippedBeforeAnchor/);
+
+    // BUG-06: Auditor hook & SOC AuditIntegrityTab default to FULL scan (fullScan=true) and surface skippedBeforeAnchor transparently
+    const auditorHook = fs.readFileSync(
+      path.join(webRoot, 'app/auditor/hooks/use-auditor-data.ts'),
+      'utf8',
+    );
+    const socAuditTab = fs.readFileSync(
+      path.join(webRoot, 'app/security/tabs/audit-integrity-tab.tsx'),
+      'utf8',
+    );
+    assert.match(auditorHook, /useState<AuditVerificationMode>\('FULL'\)/);
+    assert.match(auditorHook, /buildVerifyHashChainEndpoint/);
+    assert.match(socAuditTab, /useState<SocAuditVerifyMode>\('FULL'\)/);
+    assert.match(socAuditTab, /soc-verify-mode/);
+    assert.match(socAuditTab, /buildSocAuditVerifyEndpoint/);
+    assert.match(socAuditTab, /skippedBeforeAnchor/);
 
     // No window.alert / window.confirm anywhere in /auditor
     for (const src of [workspace, auditTab, exportTab, exportModal, detailModal, chainTab]) {
       assert.doesNotMatch(src, /window\.(alert|confirm)\(/);
     }
+
+    // BUG-07: Pending export stall warning (>60s) & bounded background polling
+    const nowMs = Date.parse('2026-12-03T10:05:00.000Z');
+    assert.equal(PENDING_EXPORT_WARNING_THRESHOLD_MS, 60_000);
+    assert.equal(MAX_PENDING_POLL_WINDOW_MS, 180_000);
+    const stalledJobs = findStalledPendingExportJobs(
+      [
+        {
+          id: 'job-stalled',
+          exportType: 'AUDIT_LOGS',
+          format: 'CSV',
+          status: 'PENDING',
+          createdAt: '2026-12-03T10:03:50.000Z', // 70s ago
+        },
+        {
+          id: 'job-fresh',
+          exportType: 'AUDIT_LOGS',
+          format: 'JSON',
+          status: 'PENDING',
+          createdAt: '2026-12-03T10:04:30.000Z', // 30s ago
+        },
+        {
+          id: 'job-processing',
+          exportType: 'AUDIT_LOGS',
+          format: 'PDF',
+          status: 'PROCESSING',
+          createdAt: '2026-12-03T10:02:00.000Z', // processing is NOT stalled pending
+        },
+        {
+          id: 'job-expired',
+          exportType: 'AUDIT_LOGS',
+          format: 'CSV',
+          status: 'PENDING',
+          isExpired: true,
+          createdAt: '2026-12-03T10:01:00.000Z',
+        },
+      ],
+      nowMs,
+    );
+    assert.deepEqual(
+      stalledJobs.map((j) => j.id),
+      ['job-stalled'],
+    );
+    assert.equal(formatStalledPendingWarning(0), null);
+    assert.match(formatStalledPendingWarning(1) || '', /@sda\/worker/);
+    assert.match(exportTab, /stalledWarning/);
+
+    const pollingSrc = fs.readFileSync(
+      path.join(webRoot, 'app/auditor/hooks/use-export-polling.ts'),
+      'utf8',
+    );
+    assert.match(pollingSrc, /MAX_PENDING_POLL_WINDOW_MS/);
+    assert.match(pollingSrc, /allPendingPollExpired/);
+
+    // BUG-08: hydrateUser triggers background refreshUser() if RBAC scoping fields are missing
+    const authContextSrc = fs.readFileSync(path.join(webRoot, 'lib/auth-context.tsx'), 'utf8');
+    assert.match(authContextSrc, /!Array\.isArray\(nextUser\.globalPermissions\)/);
+    assert.match(authContextSrc, /void refreshUser\(\)/);
   });
 });

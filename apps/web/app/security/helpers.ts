@@ -12,12 +12,39 @@ export const AUDIT_PARTITIONS = [
   'GLOBAL',
   'AUTH',
   'DOCUMENT',
+  'ACCESS_GRANT',
   'ACCESS_SESSION',
   'RBAC',
+  'ABAC',
   'AUDIT',
   'SECURITY',
   'SECURITY_OPERATIONS',
 ] as const;
+
+export type SocAuditVerifyMode = 'FULL' | 'INCREMENTAL';
+
+/**
+ * Thuật toán: Tạo Đường Dẫn Kiểm Chứng Chuỗi Băm SOC Với Cờ `fullScan` Tường Minh (`buildSocAuditVerifyEndpoint`)
+ * Mục đích: Đặt mặc định `fullScan=true` cho thao tác kiểm chứng thủ công trên trang SOC để luôn phát hiện giả mạo lịch sử trước điểm neo.
+ */
+export function buildSocAuditVerifyEndpoint(mode: SocAuditVerifyMode = 'FULL'): string {
+  return `/audit-logs/verify?fullScan=${mode === 'FULL' ? 'true' : 'false'}`;
+}
+
+/**
+ * Thuật toán: Tạo Nhãn Chế Độ Kiểm Chứng Cho Từng Phân Vùng Trên Trang SOC (`formatSocVerifyEntryModeLabel`)
+ */
+export function formatSocVerifyEntryModeLabel(entry: {
+  verificationMode?: SocAuditVerifyMode | undefined;
+  resumedFromAnchorSequence?: string | undefined;
+}): string {
+  const isIncremental =
+    entry.verificationMode === 'INCREMENTAL' || Boolean(entry.resumedFromAnchorSequence);
+  if (!isIncremental) return 'Quét toàn phần';
+  return entry.resumedFromAnchorSequence
+    ? `Quét từ điểm neo #${entry.resumedFromAnchorSequence}`
+    : 'Quét từ điểm neo gần nhất';
+}
 
 const MAX_PG_BIGINT = 9223372036854775807n;
 

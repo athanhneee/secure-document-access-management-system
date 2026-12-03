@@ -7,6 +7,7 @@ import type {
   AuditLogsPaginatedResponse,
   AuditorPaginationInfo,
   AuditTrailFilters,
+  AuditVerificationMode,
   ChainVerificationReport,
   ExportFormat,
   ExportJobItem,
@@ -16,6 +17,8 @@ import type {
 
 const ISO_DATE_ONLY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 const OPTIMISTIC_JOB_GRACE_MS = 15_000;
+export const PENDING_EXPORT_WARNING_THRESHOLD_MS = 60_000;
+export const MAX_PENDING_POLL_WINDOW_MS = 180_000;
 
 export { AUDIT_PARTITIONS };
 
@@ -178,8 +181,68 @@ export function mergeExportJobHistory(
 }
 
 /**
+ * Thuật toán: Phát Hiện Tác Vụ Xuất Báo Cáo Bị Treo `PENDING` Quá Ngưỡng 60 Giây (`findStalledPendingExportJobs`, BUG-07)
+ */
+export function findStalledPendingExportJobs(
+  jobs: readonly ExportJobItem[],
+  nowMs = Date.now(),
+  thresholdMs = PENDING_EXPORT_WARNING_THRESHOLD_MS,
+): ExportJobItem[] {
+  return jobs.filter((job) => {
+    if (job.status !== 'PENDING' || job.isExpired) return false;
+    const createdMs = Date.parse(job.createdAt);
+    return Number.isFinite(createdMs) && nowMs - createdMs >= thresholdMs;
+  });
+}
+
+/**
+ * Thuật toán: Tạo Thông Điệp Cảnh Báo Khi Có Tác Vụ Xuất Báo Cáo Chờ Quá 60 Giây (`formatStalledPendingWarning`, BUG-07)
+ */
+export function formatStalledPendingWarning(stalledCount: number): string | null {
+  if (stalledCount <= 0) return null;
+  return `Có ${stalledCount} yêu cầu xuất báo cáo đang chờ xử lý quá 60 giây. Vui lòng kiểm tra dịch vụ xử lý nền (@sda/worker) đang hoạt động hoặc bấm Làm mới để đồng bộ lại.`;
+}
+
+/**
+ * Thuật toán: Tạo Đường Dẫn Kiểm Chứng Chuỗi Băm Kiểm Toán Có Tham Số `fullScan` Tường Minh (`buildVerifyHashChainEndpoint`)
+ * Mục đích: Đảm bảo kiểm chứng thủ công từ giao diện mặc định gửi `fullScan=true` (quét toàn bộ chuỗi từ bản ghi #1),
+ * đồng thời hỗ trợ tùy chọn `fullScan=false` để quét nhanh từ điểm neo hợp lệ gần nhất.
+ */
+export function buildVerifyHashChainEndpoint(
+  partition: string,
+  mode: AuditVerificationMode = 'FULL',
+): string {
+  const params = new URLSearchParams();
+  if (partition && partition !== 'ALL') {
+    params.set('chainPartition', partition);
+  }
+  params.set('fullScan', mode === 'FULL' ? 'true' : 'false');
+  return `/audit-logs/verify?${params.toString()}`;
+}
+
+/**
+ * Thuật toán: Tạo Nhãn Chế Độ Kiểm Chứng Hiển Thị Minh Bạch (`formatAuditVerificationModeLabel`)
+ */
+export function formatAuditVerificationModeLabel(
+  report: Pick<ChainVerificationReport, 'verificationMode' | 'resumedAnchorLabels'>,
+): string {
+  if (report.verificationMode !== 'INCREMENTAL') {
+    return 'Quét toàn phần';
+  }
+  if (report.resumedAnchorLabels.length === 1 && report.resumedAnchorLabels[0]) {
+    const label = report.resumedAnchorLabels[0];
+    return label.startsWith('#') ? `Quét từ điểm neo ${label}` : `Quét từ điểm neo (${label})`;
+  }
+  if (report.resumedAnchorLabels.length > 1) {
+    return `Quét từ điểm neo (${report.resumedAnchorLabels.join(', ')})`;
+  }
+  return 'Quét từ điểm neo gần nhất';
+}
+
+/**
  * Thuật toán: Tổng Hợp Xác Minh Toàn Vẹn Chuỗi Băm Đơn Hoặc Đa Phân Vùng Kèm Số Thứ Tự Vi Phạm (`aggregatePartitionVerifications`)
- * Mục đích: Chuẩn hóa phản hồi từ `GET /audit-logs/verify` (cả một phân vùng lẫn toàn bộ phân vùng), giữ nguyên số thứ tự `#sequence` cho từng vị trí sai lệch và tổng hợp số điểm neo đã đối soát.
+ * Mục đích: Chuẩn hóa phản hồi từ `GET /audit-logs/verify` (cả một phân vùng lẫn toàn bộ phân vùng), giữ nguyên số thứ tự `#sequence`,
+ * chế độ kiểm chứng (`FULL` / `INCREMENTAL`), điểm neo tiếp nối và tổng số bản ghi bị bỏ qua (`skippedBeforeAnchor`).
  */
 export function aggregatePartitionVerifications(res: VerifyHashChainResponse): {
   report: ChainVerificationReport;
@@ -210,8 +273,22 @@ export function aggregatePartitionVerifications(res: VerifyHashChainResponse): {
   }
 
   const totalChecked = partitions.reduce((acc, p) => acc + (p.totalChecked || 0), 0);
+  const totalSkippedBeforeAnchor = partitions.reduce(
+    (acc, p) =>
+      acc + (typeof p.skippedBeforeAnchor === 'number' ? Math.max(0, p.skippedBeforeAnchor) : 0),
+    0,
+  );
   const totalAnchorsChecked = partitions.reduce((acc, p) => acc + (p.anchorsChecked || 0), 0);
-  const resumedFromAnchors = partitions.some((p) => Boolean(p.resumedFromAnchorSequence));
+  const resumedFromAnchors = partitions.some(
+    (p) => p.verificationMode === 'INCREMENTAL' || Boolean(p.resumedFromAnchorSequence),
+  );
+  const verificationMode: AuditVerificationMode = resumedFromAnchors ? 'INCREMENTAL' : 'FULL';
+  const resumedPartitions = partitions.filter((p) => Boolean(p.resumedFromAnchorSequence));
+  const resumedAnchorLabels = resumedPartitions.map((p) =>
+    partitions.length === 1
+      ? `#${p.resumedFromAnchorSequence}`
+      : `${formatAuditPartitionLabel(p.partition)} #${p.resumedFromAnchorSequence}`,
+  );
   const allViolations = partitions.flatMap((p) =>
     (p.violations || []).map((v) =>
       formatAuditViolationMessage(v.partition || p.partition, v.code, v.sequence),
@@ -231,8 +308,11 @@ export function aggregatePartitionVerifications(res: VerifyHashChainResponse): {
     report: {
       isChainValid: isAllValid,
       totalEntriesChecked: totalChecked,
+      totalSkippedBeforeAnchor,
       totalAnchorsChecked,
+      verificationMode,
       resumedFromAnchors,
+      resumedAnchorLabels,
       partitions,
       brokenSequences: allViolations,
       verifiedAt: new Date().toISOString(),
@@ -316,7 +396,10 @@ export function downloadVerificationReportJson(report: ChainVerificationReport):
       isChainValid: report.isChainValid,
       chainPartition: report.chainPartition,
       totalEntriesChecked: report.totalEntriesChecked,
+      totalSkippedBeforeAnchor: report.totalSkippedBeforeAnchor,
       totalAnchorsChecked: report.totalAnchorsChecked,
+      verificationMode: report.verificationMode,
+      resumedAnchorLabels: report.resumedAnchorLabels,
       verificationScope: report.resumedFromAnchors
         ? 'CHECKPOINT_RESUMED_WITH_PRIOR_ANCHOR_AND_COUNT_CHECK'
         : 'FULL_GENESIS_SCAN',

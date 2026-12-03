@@ -14,28 +14,37 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { formatAuditPartitionLabel, formatSafeDateVi } from '@/lib/ui-labels';
-import { AUDIT_PARTITION_OPTIONS, downloadVerificationReportJson } from '../helpers';
-import type { AuditAnchorItem, ChainVerificationReport } from '../types';
+import {
+  AUDIT_PARTITION_OPTIONS,
+  downloadVerificationReportJson,
+  formatAuditVerificationModeLabel,
+} from '../helpers';
+import type { AuditAnchorItem, AuditVerificationMode, ChainVerificationReport } from '../types';
 
 interface ChainIntegrityTabProps {
   verificationReport: ChainVerificationReport | null;
   anchors: AuditAnchorItem[];
   verifyPartition: string;
+  verifyMode: AuditVerificationMode;
   isVerifyingChain: boolean;
   onVerifyPartitionChange: (partition: string) => void;
+  onVerifyModeChange: (mode: AuditVerificationMode) => void;
   onVerifyHashChain: () => Promise<void>;
 }
 
 /**
  * Thuật toán: Giao Diện Kiểm Chứng Toàn Vẹn Chuỗi Băm Đa Phân Vùng, Biên Bản JSON & Danh Mục Điểm Neo Chữ Ký (`ChainIntegrityTab`)
- * Mục đích: Cho phép kiểm toán viên chọn đối soát toàn hệ thống hoặc từng phân vùng, hiển thị trung thực phạm vi điểm neo, số thứ tự vi phạm `#sequence`, xuất biên bản JSON và xem danh sách điểm neo HMAC ở chế độ chỉ đọc.
+ * Mục đích: Cho phép kiểm toán viên chọn đối soát toàn hệ thống hoặc từng phân vùng, mặc định quét toàn phần từ bản ghi đầu (`fullScan=true`)
+ * kèm tùy chọn quét nhanh từ điểm neo gần nhất, hiển thị rõ nhãn chế độ và số bản ghi bỏ qua (`skippedBeforeAnchor`) để không bao giờ gây hiểu nhầm.
  */
 export function ChainIntegrityTab({
   verificationReport,
   anchors,
   verifyPartition,
+  verifyMode,
   isVerifyingChain,
   onVerifyPartitionChange,
+  onVerifyModeChange,
   onVerifyHashChain,
 }: ChainIntegrityTabProps) {
   const partitionName = verificationReport
@@ -44,11 +53,16 @@ export function ChainIntegrityTab({
       ? 'Toàn hệ thống'
       : formatAuditPartitionLabel(verifyPartition);
 
-  const scopeDescription = verificationReport
-    ? verificationReport.resumedFromAnchors
-      ? 'Đối soát điểm neo HMAC + số lượng bản ghi trước điểm neo + toàn bộ mắt xích mới'
-      : 'Quét toàn phần từ mắt xích khởi đầu (#1)'
-    : 'Đối soát chữ ký HMAC-SHA256, liên kết mắt xích và điểm neo toàn vẹn';
+  const selectedScopeDescription =
+    verifyMode === 'FULL'
+      ? 'Quét toàn bộ chuỗi từ bản ghi đầu (#1) · phát hiện mọi giả mạo lịch sử'
+      : 'Quét nhanh từ điểm neo gần nhất · bỏ qua tái băm bản ghi trước điểm neo';
+
+  const resultModeLabel = verificationReport
+    ? formatAuditVerificationModeLabel(verificationReport)
+    : null;
+  const isIncrementalResult = verificationReport?.verificationMode === 'INCREMENTAL';
+  const skippedCount = verificationReport?.totalSkippedBeforeAnchor ?? 0;
 
   return (
     <div className="space-y-4">
@@ -79,6 +93,21 @@ export function ChainIntegrityTab({
               </Select>
             </div>
 
+            <div className="space-y-1.5">
+              <label htmlFor="auditor-verify-mode" className="font-medium text-[#222222]">
+                Chế độ kiểm chứng
+              </label>
+              <Select
+                id="auditor-verify-mode"
+                value={verifyMode}
+                onChange={(e) => onVerifyModeChange(e.target.value as AuditVerificationMode)}
+                disabled={isVerifyingChain}
+              >
+                <option value="FULL">Quét toàn bộ chuỗi từ bản ghi đầu (Khuyến nghị)</option>
+                <option value="INCREMENTAL">Quét nhanh từ điểm neo gần nhất</option>
+              </Select>
+            </div>
+
             <div className="rounded-[20px] border border-[#ebebeb] bg-[#f7f7f7] p-3.5 space-y-2 text-[#222222]">
               <div className="flex justify-between gap-2">
                 <span className="text-[#717171]">Phân vùng dữ liệu</span>
@@ -92,7 +121,13 @@ export function ChainIntegrityTab({
               </div>
               <div className="flex justify-between gap-2">
                 <span className="text-[#717171]">Phạm vi đối soát</span>
-                <span className="font-semibold text-[#008A05] text-right">{scopeDescription}</span>
+                <span
+                  className={`font-semibold text-right ${
+                    verifyMode === 'FULL' ? 'text-[#008A05]' : 'text-[#222222]'
+                  }`}
+                >
+                  {selectedScopeDescription}
+                </span>
               </div>
             </div>
 
@@ -129,14 +164,42 @@ export function ChainIntegrityTab({
             {verificationReport ? (
               verificationReport.isChainValid ? (
                 <div className="space-y-3 rounded-[20px] border border-[#008A05]/20 bg-[#008A05]/5 p-4">
-                  <div className="flex items-center gap-2 text-[#008A05] font-semibold border-b border-[#008A05]/15 pb-2">
-                    <CheckCircle2 size={16} strokeWidth={1.75} aria-hidden="true" />
-                    <span>
-                      {verificationReport.totalEntriesChecked === 0
-                        ? 'Chưa có bản ghi kiểm toán nào'
-                        : 'Chuỗi nhật ký toàn vẹn · Không phát hiện sai lệch'}
-                    </span>
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#008A05]/15 pb-2">
+                    <div className="flex items-center gap-2 text-[#008A05] font-semibold">
+                      <CheckCircle2 size={16} strokeWidth={1.75} aria-hidden="true" />
+                      <span>
+                        {verificationReport.totalEntriesChecked === 0
+                          ? 'Chưa có bản ghi kiểm toán nào'
+                          : isIncrementalResult && skippedCount > 0
+                            ? 'Chuỗi sau điểm neo toàn vẹn · Chưa rà soát lịch sử trước điểm neo'
+                            : 'Chuỗi nhật ký toàn vẹn · Không phát hiện sai lệch'}
+                      </span>
+                    </div>
+                    {resultModeLabel && (
+                      <Badge variant={isIncrementalResult ? 'warning' : 'success'}>
+                        {resultModeLabel}
+                      </Badge>
+                    )}
                   </div>
+                  {isIncrementalResult && skippedCount > 0 && (
+                    <div
+                      role="note"
+                      className="flex items-start gap-2 rounded-[12px] border border-[#E07912]/40 bg-[#ffffff] p-2.5 text-xs text-[#222222]"
+                    >
+                      <AlertTriangle
+                        size={16}
+                        strokeWidth={1.75}
+                        className="shrink-0 text-[#E07912] mt-0.5"
+                        aria-hidden="true"
+                      />
+                      <span>
+                        Chế độ quét nhanh đã bỏ qua{' '}
+                        <strong className="tabular-nums">{skippedCount} bản ghi</strong> trước điểm
+                        neo. Chọn &quot;Quét toàn bộ chuỗi từ bản ghi đầu&quot; để phát hiện giả mạo
+                        dữ liệu lịch sử.
+                      </span>
+                    </div>
+                  )}
                   <div className="space-y-1.5 text-[#222222]">
                     <div className="flex justify-between gap-2">
                       <span className="text-[#717171]">Phân vùng đối soát:</span>
@@ -145,9 +208,25 @@ export function ChainIntegrityTab({
                       </span>
                     </div>
                     <div className="flex justify-between gap-2">
+                      <span className="text-[#717171]">Chế độ kiểm chứng:</span>
+                      <span className="font-semibold text-[#222222] text-right">
+                        {resultModeLabel}
+                      </span>
+                    </div>
+                    <div className="flex justify-between gap-2">
                       <span className="text-[#717171]">Số bản ghi đã kiểm tra:</span>
                       <span className="font-semibold text-[#222222] tabular-nums">
                         {verificationReport.totalEntriesChecked} bản ghi
+                      </span>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <span className="text-[#717171]">Bản ghi bỏ qua trước điểm neo:</span>
+                      <span
+                        className={`font-semibold tabular-nums ${
+                          skippedCount > 0 ? 'text-[#C13515]' : 'text-[#222222]'
+                        }`}
+                      >
+                        {skippedCount} bản ghi
                       </span>
                     </div>
                     <div className="flex justify-between gap-2">
@@ -170,14 +249,21 @@ export function ChainIntegrityTab({
                 </div>
               ) : (
                 <div className="space-y-3 rounded-[20px] border border-[#dddddd] bg-[#f7f7f7] p-4">
-                  <div className="flex items-center gap-2 text-[#C13515] font-semibold border-b border-[#ebebeb] pb-2">
-                    <AlertTriangle
-                      size={16}
-                      strokeWidth={1.75}
-                      className="shrink-0"
-                      aria-hidden="true"
-                    />
-                    <span>Cảnh báo: Phát hiện sai lệch tính toàn vẹn nhật ký</span>
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#ebebeb] pb-2">
+                    <div className="flex items-center gap-2 text-[#C13515] font-semibold">
+                      <AlertTriangle
+                        size={16}
+                        strokeWidth={1.75}
+                        className="shrink-0"
+                        aria-hidden="true"
+                      />
+                      <span>Cảnh báo: Phát hiện sai lệch tính toàn vẹn nhật ký</span>
+                    </div>
+                    {resultModeLabel && (
+                      <Badge variant={isIncrementalResult ? 'warning' : 'info'}>
+                        {resultModeLabel}
+                      </Badge>
+                    )}
                   </div>
                   <div className="space-y-1.5 text-[#222222]">
                     <div className="flex justify-between gap-2">
@@ -187,9 +273,21 @@ export function ChainIntegrityTab({
                       </span>
                     </div>
                     <div className="flex justify-between gap-2">
+                      <span className="text-[#717171]">Chế độ kiểm chứng:</span>
+                      <span className="font-semibold text-[#222222] text-right">
+                        {resultModeLabel}
+                      </span>
+                    </div>
+                    <div className="flex justify-between gap-2">
                       <span className="text-[#717171]">Số bản ghi đã kiểm tra:</span>
                       <span className="font-semibold text-[#222222] tabular-nums">
                         {verificationReport.totalEntriesChecked} bản ghi
+                      </span>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <span className="text-[#717171]">Bản ghi bỏ qua trước điểm neo:</span>
+                      <span className="font-semibold text-[#222222] tabular-nums">
+                        {skippedCount} bản ghi
                       </span>
                     </div>
                     <div className="flex justify-between gap-2">

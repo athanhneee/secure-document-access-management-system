@@ -9,7 +9,12 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { InteractiveHoverButton } from '@/components/ui/interactive-hover-button';
 import { Select } from '@/components/ui/select';
 import { formatAuditPartitionLabel, formatAuditViolationMessage } from '@/lib/ui-labels';
-import { AUDIT_PARTITIONS } from '../helpers';
+import {
+  AUDIT_PARTITIONS,
+  buildSocAuditVerifyEndpoint,
+  formatSocVerifyEntryModeLabel,
+  type SocAuditVerifyMode,
+} from '../helpers';
 import {
   AuditAnchorsSection,
   AuditSystemLogsSection,
@@ -21,6 +26,9 @@ interface AuditVerificationEntry {
   partition: string;
   valid: boolean;
   totalChecked: number;
+  skippedBeforeAnchor?: number | undefined;
+  verificationMode?: SocAuditVerifyMode | undefined;
+  resumedFromAnchorSequence?: string | undefined;
   anchorsChecked: number;
   violations: Array<{ code: string; partition: string; sequence: string; message: string }>;
 }
@@ -45,6 +53,7 @@ export function AuditIntegrityTab({
   onError,
 }: AuditIntegrityTabProps) {
   const [selectedPartition, setSelectedPartition] = useState<string>('AUTH');
+  const [verifyMode, setVerifyMode] = useState<SocAuditVerifyMode>('FULL');
   const [anchors, setAnchors] = useState<AuditAnchorRow[]>([]);
   const [logs, setLogs] = useState<AuditLogRow[]>([]);
   const [logsPage, setLogsPage] = useState(1);
@@ -177,18 +186,36 @@ export function AuditIntegrityTab({
     setIsVerifying(true);
     setLocalError(null);
     try {
+      const endpoint = buildSocAuditVerifyEndpoint(verifyMode);
       const res = await apiClient<AuditVerificationEntry | Record<string, AuditVerificationEntry>>(
-        '/audit-logs/verify',
+        endpoint,
       );
       const entries =
         'partition' in res && typeof res.partition === 'string'
           ? [res as AuditVerificationEntry]
-          : Object.values(res as Record<string, AuditVerificationEntry>);
+          : Object.values(res as Record<string, AuditVerificationEntry>).filter(
+              (item): item is AuditVerificationEntry =>
+                Boolean(item && typeof item === 'object' && typeof item.partition === 'string'),
+            );
       setVerifyReport(entries);
       const brokenCount = entries.filter((e) => !e.valid).length;
+      const totalSkipped = entries.reduce(
+        (acc, e) =>
+          acc +
+          (typeof e.skippedBeforeAnchor === 'number' ? Math.max(0, e.skippedBeforeAnchor) : 0),
+        0,
+      );
+      const hasIncremental = entries.some(
+        (e) => e.verificationMode === 'INCREMENTAL' || Boolean(e.resumedFromAnchorSequence),
+      );
       if (brokenCount === 0) {
+        const modeSummary = hasIncremental
+          ? totalSkipped > 0
+            ? ` (Quét từ điểm neo · bỏ qua ${totalSkipped} bản ghi trước điểm neo)`
+            : ' (Quét từ điểm neo)'
+          : ' (Quét toàn phần từ bản ghi đầu)';
         onMessage(
-          `Đã xác minh toàn vẹn ${entries.length} phân vùng chuỗi kiểm toán — không phát hiện sai lệch.`,
+          `Đã xác minh toàn vẹn ${entries.length} phân vùng chuỗi kiểm toán${modeSummary} — không phát hiện sai lệch.`,
         );
       } else {
         onError(
@@ -206,6 +233,20 @@ export function AuditIntegrityTab({
   }
 
   const hasBrokenPartitions = Boolean(verifyReport && verifyReport.some((e) => !e.valid));
+  const reportTotalSkipped = verifyReport
+    ? verifyReport.reduce(
+        (acc, e) =>
+          acc +
+          (typeof e.skippedBeforeAnchor === 'number' ? Math.max(0, e.skippedBeforeAnchor) : 0),
+        0,
+      )
+    : 0;
+  const reportHasIncremental = Boolean(
+    verifyReport &&
+    verifyReport.some(
+      (e) => e.verificationMode === 'INCREMENTAL' || Boolean(e.resumedFromAnchorSequence),
+    ),
+  );
 
   return (
     <div className="space-y-4">
@@ -249,6 +290,20 @@ export function AuditIntegrityTab({
                 </>
               )}
 
+              <label htmlFor="soc-verify-mode" className="sr-only">
+                Chọn chế độ kiểm chứng chuỗi kiểm toán
+              </label>
+              <Select
+                id="soc-verify-mode"
+                value={verifyMode}
+                onChange={(e) => setVerifyMode(e.target.value as SocAuditVerifyMode)}
+                disabled={isVerifying}
+                wrapperClassName="w-full sm:w-64"
+              >
+                <option value="FULL">Quét toàn bộ chuỗi từ bản ghi đầu</option>
+                <option value="INCREMENTAL">Quét nhanh từ điểm neo gần nhất</option>
+              </Select>
+
               <InteractiveHoverButton
                 type="button"
                 size="sm"
@@ -279,39 +334,75 @@ export function AuditIntegrityTab({
         <CardContent className="space-y-4">
           {verifyReport && (
             <div className="rounded-[16px] border border-[#ebebeb] bg-[#f7f7f7] p-3.5 space-y-2.5 text-xs">
-              <div
-                className={`font-semibold flex items-center gap-1.5 ${
-                  hasBrokenPartitions ? 'text-[#C13515]' : 'text-[#222222]'
-                }`}
-              >
-                {hasBrokenPartitions ? (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div
+                  className={`font-semibold flex items-center gap-1.5 ${
+                    hasBrokenPartitions ? 'text-[#C13515]' : 'text-[#222222]'
+                  }`}
+                >
+                  {hasBrokenPartitions ? (
+                    <AlertTriangle
+                      size={16}
+                      strokeWidth={1.75}
+                      className="text-[#C13515] shrink-0"
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <CheckCircle2
+                      size={16}
+                      strokeWidth={1.75}
+                      className="text-[#008A05] shrink-0"
+                      aria-hidden="true"
+                    />
+                  )}
+                  <span>
+                    {hasBrokenPartitions
+                      ? `Phát hiện sai lệch mật mã chuỗi kiểm toán (${verifyReport.length} phân vùng đã kiểm tra)`
+                      : reportHasIncremental && reportTotalSkipped > 0
+                        ? `Kết quả quét nhanh từ điểm neo (${verifyReport.length} phân vùng · chưa rà soát lịch sử trước điểm neo)`
+                        : `Kết quả xác minh mật mã chuỗi kiểm toán (${verifyReport.length} phân vùng toàn vẹn)`}
+                  </span>
+                </div>
+                <Badge variant={reportHasIncremental ? 'warning' : 'success'}>
+                  {reportHasIncremental
+                    ? `Quét từ điểm neo · Bỏ qua ${reportTotalSkipped} bản ghi`
+                    : 'Quét toàn phần'}
+                </Badge>
+              </div>
+              {reportHasIncremental && reportTotalSkipped > 0 && (
+                <div
+                  role="note"
+                  className="flex items-start gap-2 rounded-[12px] border border-[#E07912]/40 bg-[#ffffff] p-2.5 text-xs text-[#222222]"
+                >
                   <AlertTriangle
                     size={16}
                     strokeWidth={1.75}
-                    className="text-[#C13515] shrink-0"
+                    className="shrink-0 text-[#E07912] mt-0.5"
                     aria-hidden="true"
                   />
-                ) : (
-                  <CheckCircle2
-                    size={16}
-                    strokeWidth={1.75}
-                    className="text-[#008A05] shrink-0"
-                    aria-hidden="true"
-                  />
-                )}
-                <span>
-                  {hasBrokenPartitions
-                    ? `Phát hiện sai lệch mật mã chuỗi kiểm toán (${verifyReport.length} phân vùng đã kiểm tra)`
-                    : `Kết quả xác minh mật mã chuỗi kiểm toán (${verifyReport.length} phân vùng toàn vẹn)`}
-                </span>
-              </div>
+                  <span>
+                    Chế độ quét nhanh đã bỏ qua{' '}
+                    <strong className="tabular-nums">{reportTotalSkipped} bản ghi</strong> trước
+                    điểm neo gần nhất. Chọn &quot;Quét toàn bộ chuỗi từ bản ghi đầu&quot; để rà soát
+                    mọi giả mạo dữ liệu lịch sử.
+                  </span>
+                </div>
+              )}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
                 {verifyReport.map((entry) => {
                   const hiddenViolationsCount = Math.max(0, entry.violations.length - 2);
+                  const isEntryIncremental =
+                    entry.verificationMode === 'INCREMENTAL' ||
+                    Boolean(entry.resumedFromAnchorSequence);
+                  const entrySkipped =
+                    typeof entry.skippedBeforeAnchor === 'number'
+                      ? Math.max(0, entry.skippedBeforeAnchor)
+                      : 0;
+                  const entryModeLabel = formatSocVerifyEntryModeLabel(entry);
                   return (
                     <div
                       key={entry.partition}
-                      className="rounded-[12px] border border-[#ebebeb] bg-[#ffffff] p-2.5 space-y-1"
+                      className="rounded-[12px] border border-[#ebebeb] bg-[#ffffff] p-2.5 space-y-1.5"
                     >
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-semibold text-[#222222]">
@@ -321,8 +412,20 @@ export function AuditIntegrityTab({
                           {entry.valid ? 'Toàn vẹn' : `${entry.violations.length} lỗi`}
                         </Badge>
                       </div>
-                      <div className="text-[#717171]">
-                        Đã kiểm tra: {entry.totalChecked} bản ghi · {entry.anchorsChecked} điểm neo
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <Badge variant={isEntryIncremental ? 'warning' : 'info'}>
+                          {entryModeLabel}
+                        </Badge>
+                        <span className="text-[#717171] tabular-nums">
+                          {entry.totalChecked} bản ghi · {entry.anchorsChecked} điểm neo
+                        </span>
+                      </div>
+                      <div
+                        className={`tabular-nums ${
+                          entrySkipped > 0 ? 'font-semibold text-[#C13515]' : 'text-[#717171]'
+                        }`}
+                      >
+                        Bỏ qua trước điểm neo: {entrySkipped} bản ghi
                       </div>
                       {entry.violations.slice(0, 2).map((v, idx) => (
                         <div key={idx} className="text-[#C13515] break-words">

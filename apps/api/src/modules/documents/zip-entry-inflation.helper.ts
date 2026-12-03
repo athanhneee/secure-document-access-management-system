@@ -9,6 +9,13 @@ import { AppErrorCode } from '@sda/contracts';
 import { createXmlStreamingSecurityScanner } from './zip-xml-stream-scanner.helper.js';
 
 /**
+ * Ngưỡng dung lượng giải nén tối thiểu (1 MiB) để bắt đầu áp dụng kiểm định tỉ lệ nén.
+ * Các tệp XML định kiểu nhỏ trong OOXML (`word/styles.xml`, `word/stylesWithEffects.xml`, ...)
+ * thường < 1 MiB nhưng có tỉ lệ nén 25x–50x hợp pháp nên không gây rủi ro cạn kiệt tài nguyên.
+ */
+export const MIN_RATIO_CHECK_UNCOMPRESSED_BYTES = 1_048_576;
+
+/**
  * Thuật toán: Khởi tạo con trỏ PKZIP lười (`lazyEntries: true`) kèm chuẩn hóa lỗi mở tệp sang `400 INVALID_FILE_TYPE`.
  * Chặn việc `yauzl` ném `Error` thô gây HTTP 500 khi người dùng tải lên tệp nén bị cắt cụt hoặc sai chữ ký EOCD.
  */
@@ -46,6 +53,7 @@ export function inflateAndInspectZipEntry(params: {
   lowerName: string;
   maxTotalUncompressedSize: number;
   maxCompressionRatio: number;
+  minRatioCheckUncompressedBytes?: number;
   addActualBytes: (delta: number) => number;
   isSettled: () => boolean;
   finishReject: (err: Error) => void;
@@ -56,6 +64,7 @@ export function inflateAndInspectZipEntry(params: {
     lowerName,
     maxTotalUncompressedSize,
     maxCompressionRatio,
+    minRatioCheckUncompressedBytes = MIN_RATIO_CHECK_UNCOMPRESSED_BYTES,
     addActualBytes,
     isSettled,
     finishReject,
@@ -93,8 +102,8 @@ export function inflateAndInspectZipEntry(params: {
           }),
         );
       }
-      if (entry.compressedSize > 64) {
-        const actualRatio = entryActualBytes / entry.compressedSize;
+      if (entryActualBytes > minRatioCheckUncompressedBytes) {
+        const actualRatio = entryActualBytes / Math.max(entry.compressedSize, 1);
         if (actualRatio > maxCompressionRatio) {
           readStream.destroy();
           return finishReject(

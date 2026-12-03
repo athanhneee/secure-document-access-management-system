@@ -8,7 +8,11 @@
 import { BadRequestException } from '@nestjs/common';
 import { AppErrorCode } from '@sda/contracts';
 
-export { inflateAndInspectZipEntry, openYauzlZip } from './zip-entry-inflation.helper.js';
+export {
+  MIN_RATIO_CHECK_UNCOMPRESSED_BYTES,
+  inflateAndInspectZipEntry,
+  openYauzlZip,
+} from './zip-entry-inflation.helper.js';
 export {
   MAX_RELS_INSPECT_BYTES,
   createXmlStreamingSecurityScanner,

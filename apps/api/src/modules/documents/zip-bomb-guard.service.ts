@@ -8,6 +8,7 @@ import { AppErrorCode } from '@sda/contracts';
 import { AppConfigService } from '../../config/config.service.js';
 import type { AllowedExtension } from './file-validation.service.js';
 import {
+  MIN_RATIO_CHECK_UNCOMPRESSED_BYTES,
   inflateAndInspectZipEntry,
   inspectArchiveEntryPathTraversal,
   inspectOoxmlEntryPathSecurity,
@@ -20,6 +21,7 @@ export interface ZipBombCheckOptions {
   maxTotalUncompressedSize?: number;
   maxDepth?: number;
   maxCompressionRatio?: number;
+  minRatioCheckUncompressedBytes?: number;
 }
 
 @Injectable()
@@ -51,6 +53,8 @@ export class ZipBombGuardService {
       options?.maxTotalUncompressedSize ?? this.defaultMaxTotalUncompressedSize;
     const maxDepth = options?.maxDepth ?? this.defaultMaxDepth;
     const maxCompressionRatio = options?.maxCompressionRatio ?? this.defaultMaxCompressionRatio;
+    const minRatioCheckUncompressedBytes =
+      options?.minRatioCheckUncompressedBytes ?? MIN_RATIO_CHECK_UNCOMPRESSED_BYTES;
 
     const zipFile = await openYauzlZip(source);
 
@@ -125,8 +129,8 @@ export class ZipBombGuardService {
           );
         }
 
-        if (entry.compressedSize > 64) {
-          const entryRatio = entry.uncompressedSize / entry.compressedSize;
+        if (entry.uncompressedSize > minRatioCheckUncompressedBytes) {
+          const entryRatio = entry.uncompressedSize / Math.max(entry.compressedSize, 1);
           if (entryRatio > maxCompressionRatio) {
             return finishReject(
               new BadRequestException({
@@ -154,6 +158,7 @@ export class ZipBombGuardService {
           lowerName,
           maxTotalUncompressedSize,
           maxCompressionRatio,
+          minRatioCheckUncompressedBytes,
           addActualBytes: (delta) => {
             actualTotalUncompressedSize += delta;
             return actualTotalUncompressedSize;
@@ -170,8 +175,8 @@ export class ZipBombGuardService {
           actualTotalUncompressedSize,
         );
         if (
-          totalCompressedSize > 512 &&
-          effectiveUncompressed / totalCompressedSize > maxCompressionRatio
+          effectiveUncompressed > minRatioCheckUncompressedBytes &&
+          effectiveUncompressed / Math.max(totalCompressedSize, 1) > maxCompressionRatio
         ) {
           return finishReject(
             new BadRequestException({

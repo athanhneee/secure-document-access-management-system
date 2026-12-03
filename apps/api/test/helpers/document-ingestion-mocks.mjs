@@ -31,7 +31,7 @@ export function createMockConfig(overrides = {}) {
     ZIP_MAX_TOTAL_UNCOMPRESSED_SIZE: 5_242_880,
     ZIP_MAX_ENTRIES: 50,
     ZIP_MAX_DEPTH: 5,
-    ZIP_MAX_COMPRESSION_RATIO: 20,
+    ZIP_MAX_COMPRESSION_RATIO: 100,
     DOCUMENT_AUDIT_HMAC_KEY: 'test-document-audit-hmac-key-0000000000',
     ...overrides,
   };

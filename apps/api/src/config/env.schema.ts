@@ -100,7 +100,7 @@ export const EnvSchema = z
     ZIP_MAX_DEPTH: defaultedCoercedInt(5, 1),
     ZIP_MAX_COMPRESSION_RATIO: z.preprocess(
       emptyStringToUndefined,
-      z.coerce.number().min(1).default(20),
+      z.coerce.number().min(1).default(100),
     ),
     DOCUMENT_AUDIT_HMAC_KEY: defaultedNonEmptyString(
       'local-only-document-audit-hmac-key-0000000000000000',

@@ -17,7 +17,9 @@ import {
   buildGrantResourceAttributes,
   buildGrantSubjectAttributes,
   buildRoleGrantSubjectAttributes,
+  deduplicateSubjectProfiles,
   fetchUserClearanceRank,
+  type SubjectProfile,
 } from './grant-pip.helper.js';
 import { validateGrantTargetAndSod } from './grant-target-sod.helper.js';
 import {
@@ -173,32 +175,43 @@ export async function validateCreateGrantPreconditions(params: ValidateCreateGra
     });
   }
 
-  // CONFLICT-RESOLVED: Chấm điểm ABAC và kiểm tra độ mật Bell-LaPadula theo tập người nhận của vai trò đích thay vì mượn độ mật của người cấp khi `principalType === 'ROLE'` (HIGH-11).
-  let subjectAttributes: {
-    clearanceRank: number | null;
-    departmentId: string | null;
-    employmentStatus: string | null;
-    projects: string[];
-  };
+  // CONFLICT-RESOLVED: Chấm điểm ABAC và kiểm tra độ mật Bell-LaPadula theo từng hồ sơ người giữ vai trò đích (khử trùng lặp) thay vì gộp departmentId=null khi người giữ vai trò ở nhiều phòng ban (HIGH-11).
+  const subjectProfilesToEvaluate: SubjectProfile[] = [];
   if (input.principalType === 'USER' && input.principalUserId) {
-    subjectAttributes = await buildGrantSubjectAttributes(database, input.principalUserId, now);
+    subjectProfilesToEvaluate.push(
+      await buildGrantSubjectAttributes(database, input.principalUserId, now),
+    );
   } else if (input.principalType === 'ROLE' && input.principalRoleId) {
     const roleSubject = await buildRoleGrantSubjectAttributes(database, input.principalRoleId, now);
-    if ((roleSubject.clearanceRank ?? 0) < documentRank) {
+    if (
+      (typeof database?.userRole?.findMany === 'function' && roleSubject.holderCount === 0) ||
+      (roleSubject.clearanceRank ?? 0) < documentRank
+    ) {
       throw new ForbiddenException({
         errorCode: AppErrorCode.GRANT_CLEARANCE_INSUFFICIENT,
         message:
-          'Target role holders do not all satisfy the clearance level required for this document classification.',
+          roleSubject.holderCount === 0
+            ? 'Target role currently has no active holders eligible for this document classification.'
+            : 'Target role holders do not all satisfy the clearance level required for this document classification.',
       });
     }
-    subjectAttributes = roleSubject;
+    if (roleSubject.holderProfiles.length > 0) {
+      subjectProfilesToEvaluate.push(...deduplicateSubjectProfiles(roleSubject.holderProfiles));
+    } else {
+      subjectProfilesToEvaluate.push({
+        clearanceRank: roleSubject.clearanceRank,
+        departmentId: roleSubject.departmentId,
+        employmentStatus: roleSubject.employmentStatus,
+        projects: roleSubject.projects,
+      });
+    }
   } else {
-    subjectAttributes = {
+    subjectProfilesToEvaluate.push({
       clearanceRank: 0,
       departmentId: null,
       employmentStatus: null,
       projects: [],
-    };
+    });
   }
   const resourceAttributes = buildGrantResourceAttributes(document, currentClassification);
   const staticIssuanceEnvironment = {
@@ -211,34 +224,36 @@ export async function validateCreateGrantPreconditions(params: ValidateCreateGra
   };
 
   for (const permission of input.permissions) {
-    const abacResult = await abac.evaluate({
-      resourceType: 'DOCUMENT',
-      action: permission as 'VIEW' | 'DOWNLOAD',
-      subject: subjectAttributes,
-      resource: resourceAttributes,
-      environment: staticIssuanceEnvironment,
-    });
-    if (abacResult.decision === 'DENY') {
-      const missingAttributes: string[] = [];
-      if (abacResult.reasonCode === 'MISSING_REQUIRED_ATTRIBUTE') {
-        if (subjectAttributes.departmentId === null) missingAttributes.push('SUBJECT_DEPARTMENT');
-        if (subjectAttributes.clearanceRank === null) missingAttributes.push('CLEARANCE_LEVEL');
-        if (subjectAttributes.employmentStatus === null)
-          missingAttributes.push('EMPLOYMENT_STATUS');
-        if (resourceAttributes.classificationRank === null)
-          missingAttributes.push('CLASSIFICATION_RANK');
-        if (resourceAttributes.category === null) missingAttributes.push('RESOURCE_CATEGORY');
-      }
-      const missingSuffix =
-        missingAttributes.length > 0 ? ` (${missingAttributes.join(', ')})` : '';
-      throw new ForbiddenException({
-        errorCode: AppErrorCode.GRANT_ABAC_DENIED,
-        message: `ABAC policy denied ${permission} access: ${abacResult.reasonCode}${missingSuffix}.`,
-        details: {
-          reasonCode: abacResult.reasonCode,
-          ...(missingAttributes.length > 0 ? { missingAttributes } : {}),
-        },
+    for (const candidateSubject of subjectProfilesToEvaluate) {
+      const abacResult = await abac.evaluate({
+        resourceType: 'DOCUMENT',
+        action: permission as 'VIEW' | 'DOWNLOAD',
+        subject: candidateSubject,
+        resource: resourceAttributes,
+        environment: staticIssuanceEnvironment,
       });
+      if (abacResult.decision === 'DENY') {
+        const missingAttributes: string[] = [];
+        if (abacResult.reasonCode === 'MISSING_REQUIRED_ATTRIBUTE') {
+          if (candidateSubject.departmentId === null) missingAttributes.push('SUBJECT_DEPARTMENT');
+          if (candidateSubject.clearanceRank === null) missingAttributes.push('CLEARANCE_LEVEL');
+          if (candidateSubject.employmentStatus === null)
+            missingAttributes.push('EMPLOYMENT_STATUS');
+          if (resourceAttributes.classificationRank === null)
+            missingAttributes.push('CLASSIFICATION_RANK');
+          if (resourceAttributes.category === null) missingAttributes.push('RESOURCE_CATEGORY');
+        }
+        const missingSuffix =
+          missingAttributes.length > 0 ? ` (${missingAttributes.join(', ')})` : '';
+        throw new ForbiddenException({
+          errorCode: AppErrorCode.GRANT_ABAC_DENIED,
+          message: `ABAC policy denied ${permission} access: ${abacResult.reasonCode}${missingSuffix}.`,
+          details: {
+            reasonCode: abacResult.reasonCode,
+            ...(missingAttributes.length > 0 ? { missingAttributes } : {}),
+          },
+        });
+      }
     }
   }
 

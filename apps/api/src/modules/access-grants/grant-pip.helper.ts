@@ -8,12 +8,46 @@ import type { getDatabaseClient } from '@sda/database';
 
 type PrismaClient = ReturnType<typeof getDatabaseClient>;
 
-type SubjectProfile = {
+export type SubjectProfile = {
   clearanceRank: number | null;
   departmentId: string | null;
   employmentStatus: string | null;
   projects: string[];
 };
+
+export type RoleGrantSubjectAttributes = SubjectProfile & {
+  holderCount: number;
+  holderProfiles: SubjectProfile[];
+};
+
+/**
+ * Thuật toán: Khử trùng lặp danh sách hồ sơ chủ thể ABAC theo bộ 4 thuộc tính tất định
+ * `(clearanceRank, departmentId, employmentStatus, projects)` để tránh đánh giá lặp PDP
+ * trên các thành viên cùng hồ sơ thuộc tính trong cùng vai trò mà vẫn bảo toàn tuyệt đối tính Fail-Closed.
+ */
+export function deduplicateSubjectProfiles(profiles: readonly SubjectProfile[]): SubjectProfile[] {
+  const seen = new Set<string>();
+  const unique: SubjectProfile[] = [];
+  for (const profile of profiles) {
+    const normalizedProjects = [...new Set(profile.projects)].sort();
+    const key = JSON.stringify([
+      profile.clearanceRank,
+      profile.departmentId,
+      profile.employmentStatus,
+      normalizedProjects,
+    ]);
+    if (!seen.has(key)) {
+      seen.add(key);
+      unique.push({
+        clearanceRank: profile.clearanceRank,
+        departmentId: profile.departmentId,
+        employmentStatus: profile.employmentStatus,
+        projects: normalizedProjects,
+      });
+    }
+  }
+  return unique;
+}
 
 type RawAttrRow = {
   user_id?: bigint;
@@ -130,7 +164,7 @@ export async function buildRoleGrantSubjectAttributes(
   database: PrismaClient,
   roleId: bigint,
   now: Date = new Date(),
-): Promise<SubjectProfile & { holderCount: number }> {
+): Promise<RoleGrantSubjectAttributes> {
   if (typeof database?.userRole?.findMany !== 'function') {
     return {
       clearanceRank: 0,
@@ -138,11 +172,13 @@ export async function buildRoleGrantSubjectAttributes(
       employmentStatus: 'ACTIVE',
       projects: [],
       holderCount: 0,
+      holderProfiles: [],
     };
   }
   const assignments = await database.userRole.findMany({
     where: {
       role_id: roleId,
+      valid_from: { lte: now },
       OR: [{ valid_to: null }, { valid_to: { gt: now } }],
       users_user_roles_user_idTousers: { status: { not: 'DISABLED' } },
     },
@@ -156,6 +192,7 @@ export async function buildRoleGrantSubjectAttributes(
       employmentStatus: null,
       projects: [],
       holderCount: 0,
+      holderProfiles: [],
     };
   }
 
@@ -173,6 +210,7 @@ export async function buildRoleGrantSubjectAttributes(
         where: {
           user_id: { in: holderIds },
           role_id: roleId,
+          valid_from: { lte: now },
           OR: [{ valid_to: null }, { valid_to: { gt: now } }],
         },
         select: { user_id: true },
@@ -274,7 +312,8 @@ export async function buildRoleGrantSubjectAttributes(
     departmentId: sharedDept,
     employmentStatus: sharedEmploymentStatus,
     projects: sharedProjects,
-    holderCount: holderIds.length,
+    holderCount: holderProfiles.length,
+    holderProfiles,
   };
 }
 

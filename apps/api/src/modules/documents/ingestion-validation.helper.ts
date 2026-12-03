@@ -45,6 +45,7 @@ export interface IngestDocumentInput {
 export interface IngestDocumentOutput {
   documentId: string;
   versionNo: number;
+  currentVersionNo?: number | undefined;
   originalFilename: string;
   mimeType: string;
   fileSizeBytes: number;

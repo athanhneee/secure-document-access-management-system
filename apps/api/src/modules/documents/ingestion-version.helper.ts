@@ -220,14 +220,14 @@ export async function persistCleanIngestedVersionWithStatus(params: {
         },
       });
 
-      if (
-        typeof tx.document?.update === 'function' &&
-        newVersion?.id &&
-        (!existingDoc || !existingDoc.current_version_id)
-      ) {
+      // BUG-17: Tự động cập nhật nguyên tử `documents.current_version_id` cho cả v1 lẫn v2+ sạch mã độc trong cùng giao dịch.
+      if (typeof tx.document?.update === 'function' && newVersion?.id) {
         await tx.document.update({
           where: { id: targetDocId },
-          data: { current_version_id: newVersion.id },
+          data: {
+            current_version_id: newVersion.id,
+            updated_at: new Date(),
+          },
         });
       }
 

@@ -35,6 +35,11 @@ export interface DocumentAuditEvent {
   actorUserId?: bigint | null;
   actorUsername?: string | null;
   documentId?: string | null;
+  /**
+   * Định danh đối tượng kiểm toán (`audit_logs.object_id`, không ràng buộc FK `documents(id)`).
+   * Cho phép lưu UUID tài liệu dự kiến trước khi bản ghi `documents` tồn tại mà không vi phạm `audit_logs_document_id_fkey`.
+   */
+  objectId?: string | null;
   versionNo?: number | null;
   reasonCode?: string | null;
   details?: Record<string, string | number | boolean | null>;
@@ -126,7 +131,7 @@ export class DocumentAuditService {
         action: event.action,
         outcome: event.outcome,
         objectType: 'DOCUMENT',
-        objectId: event.documentId ?? null,
+        objectId: event.objectId ?? event.documentId ?? null,
         documentId: event.documentId ?? null,
         actorUserId: event.actorUserId ?? null,
         actorUsername: event.actorUsername ?? null,

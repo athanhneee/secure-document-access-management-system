@@ -36,6 +36,7 @@ export async function stageAndScanQuarantineUpload(params: {
   session: UploadSessionCompensation;
   input: IngestDocumentInput;
   targetDocId: string;
+  existingDocumentId?: string | null;
   spoolFilePath: string;
   validatedInfo: ValidatedFileInfo;
   totalBytes: number;
@@ -56,6 +57,12 @@ export async function stageAndScanQuarantineUpload(params: {
     totalBytes,
     sha256Hash,
   } = params;
+  const existingDocumentId =
+    params.existingDocumentId !== undefined
+      ? params.existingDocumentId
+      : (input.documentId ?? null);
+  const prospectiveDocDetails =
+    existingDocumentId === null ? { prospectiveDocumentId: targetDocId } : {};
 
   const quarantineKey = `quarantine/${targetDocId}/${randomUUID()}${validatedInfo.extension}`;
   const quarantineStream = fs.createReadStream(spoolFilePath);
@@ -84,8 +91,10 @@ export async function stageAndScanQuarantineUpload(params: {
         outcome: 'FAILED',
         actorUserId: input.principal.userId,
         actorUsername: input.principal.username,
-        documentId: targetDocId,
+        documentId: existingDocumentId,
+        objectId: targetDocId,
         reasonCode: 'QUARANTINE_STORAGE_FAILED',
+        ...(existingDocumentId === null ? { details: { prospectiveDocumentId: targetDocId } } : {}),
       },
       input.context,
     );
@@ -108,8 +117,10 @@ export async function stageAndScanQuarantineUpload(params: {
       outcome: scanResult.status === 'CLEAN' ? 'SUCCESS' : 'FAILED',
       actorUserId: input.principal.userId,
       actorUsername: input.principal.username,
-      documentId: targetDocId,
+      documentId: existingDocumentId,
+      objectId: targetDocId,
       details: {
+        ...prospectiveDocDetails,
         scanStatus: scanResult.status,
         virusName: scanResult.virusName ?? null,
         durationMs: scanResult.durationMs,
@@ -126,9 +137,14 @@ export async function stageAndScanQuarantineUpload(params: {
         outcome: 'FAILED',
         actorUserId: input.principal.userId,
         actorUsername: input.principal.username,
-        documentId: targetDocId,
+        documentId: existingDocumentId,
+        objectId: targetDocId,
         reasonCode: AppErrorCode.SERVICE_UNAVAILABLE,
-        details: { scanStatus: 'FAILED', durationMs: scanResult.durationMs },
+        details: {
+          ...prospectiveDocDetails,
+          scanStatus: 'FAILED',
+          durationMs: scanResult.durationMs,
+        },
       },
       input.context,
     );
@@ -144,18 +160,6 @@ export async function stageAndScanQuarantineUpload(params: {
       (item) => item.key !== quarantineKey,
     );
     await compensation.compensate(session);
-    await audit.record(
-      {
-        action: 'DOCUMENT_UPLOAD_FAILED',
-        outcome: 'FAILED',
-        actorUserId: input.principal.userId,
-        actorUsername: input.principal.username,
-        documentId: targetDocId,
-        reasonCode: AppErrorCode.MALWARE_DETECTED,
-        details: { virusName: scanResult.virusName ?? 'Malware-Detected', quarantineKey },
-      },
-      input.context,
-    );
     let resolvedQuarantineDeptId =
       input.departmentId ?? (input.principal as { departmentId?: bigint }).departmentId;
     if (
@@ -169,7 +173,7 @@ export async function stageAndScanQuarantineUpload(params: {
         resolvedQuarantineDeptId = uploaderRow.department_id;
       }
     }
-    await recordQuarantinedInfectedVersion({
+    const quarantinedDocumentPersisted = await recordQuarantinedInfectedVersion({
       database,
       logger,
       documentId: targetDocId,
@@ -182,6 +186,24 @@ export async function stageAndScanQuarantineUpload(params: {
       departmentId: resolvedQuarantineDeptId ?? 1n,
       title: input.title,
     });
+    const malwareAuditDocumentId = quarantinedDocumentPersisted ? targetDocId : existingDocumentId;
+    await audit.record(
+      {
+        action: 'DOCUMENT_UPLOAD_FAILED',
+        outcome: 'FAILED',
+        actorUserId: input.principal.userId,
+        actorUsername: input.principal.username,
+        documentId: malwareAuditDocumentId,
+        objectId: targetDocId,
+        reasonCode: AppErrorCode.MALWARE_DETECTED,
+        details: {
+          ...(malwareAuditDocumentId === null ? { prospectiveDocumentId: targetDocId } : {}),
+          virusName: scanResult.virusName ?? 'Malware-Detected',
+          quarantineKey,
+        },
+      },
+      input.context,
+    );
     throw new BadRequestException({
       errorCode: AppErrorCode.MALWARE_DETECTED,
       message: `Malware detected in uploaded file: ${scanResult.virusName ?? 'Infected file'}. File has been quarantined.`,
@@ -191,6 +213,7 @@ export async function stageAndScanQuarantineUpload(params: {
 
 /**
  * Thuật toán: Lưu vết bằng chứng pháp y phiên bản tệp nhiễm mã độc ở trạng thái `DRAFT` ẩn (`discoverable = false`).
+ * Trả về `true` nếu bản ghi `documents` đã được lưu thành công để sự kiện kiểm toán `MALWARE_DETECTED` gắn khóa ngoại hợp lệ.
  */
 export async function recordQuarantinedInfectedVersion(params: {
   database: PrismaClient;
@@ -204,7 +227,7 @@ export async function recordQuarantinedInfectedVersion(params: {
   userId: bigint;
   departmentId: bigint;
   title?: string | undefined;
-}): Promise<void> {
+}): Promise<boolean> {
   try {
     await params.database.$transaction(async (tx) => {
       const existing = await tx.document.findUnique({
@@ -217,7 +240,7 @@ export async function recordQuarantinedInfectedVersion(params: {
           data: {
             id: params.documentId,
             document_code: `INF-${randomUUID().substring(0, 8).toUpperCase()}`,
-            title: params.title ?? params.filename,
+            title: (params.title?.trim() || params.filename).slice(0, 255),
             owner_id: params.userId,
             department_id: params.departmentId,
             status: 'DRAFT',
@@ -250,7 +273,9 @@ export async function recordQuarantinedInfectedVersion(params: {
         },
       });
     });
+    return true;
   } catch (err) {
     params.logger.error(`Failed to record infected document version in database: ${String(err)}`);
+    return false;
   }
 }

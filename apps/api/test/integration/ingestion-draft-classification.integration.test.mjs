@@ -283,3 +283,200 @@ test('BUG-010 PostgreSQL integration — unclassified DRAFT upload rejects TOP_S
   assert.equal(BigInt(afterValid.rows[0].business_category_id), categoryActive.id);
   assert.ok(afterValid.rows[0].current_version_id !== null);
 });
+
+test('BUG-02 PostgreSQL integration — real DocumentAuditService + audit_logs_document_id_fkey succeeds under production fail-closed for new clean, EICAR malware, and invalid uploads', async () => {
+  const { AppConfigService } = await import('../../dist/config/config.service.js');
+  const { FileValidationService } =
+    await import('../../dist/modules/documents/file-validation.service.js');
+  const { ZipBombGuardService } =
+    await import('../../dist/modules/documents/zip-bomb-guard.service.js');
+  const { ObjectStorageService } =
+    await import('../../dist/modules/documents/object-storage.service.js');
+  const { createChunkedEicarMatcher } =
+    await import('../../dist/modules/documents/antivirus-scanner.service.js');
+  const { LocalKmsService } = await import('../../dist/modules/documents/kms.service.js');
+  const { DocumentEncryptionService } =
+    await import('../../dist/modules/documents/document-encryption.service.js');
+  const { DocumentAuditService } =
+    await import('../../dist/modules/documents/document-audit.service.js');
+  const { OrphanCompensationService } =
+    await import('../../dist/modules/documents/orphan-compensation.service.js');
+  const { DocumentIngestionService } =
+    await import('../../dist/modules/documents/document-ingestion.service.js');
+  const { AuditRedactionService } =
+    await import('../../dist/modules/audit/audit-redaction.service.js');
+  const { AuditWriterService } = await import('../../dist/modules/audit/audit-writer.service.js');
+  const { AuditVerifierService } =
+    await import('../../dist/modules/audit/audit-verifier.service.js');
+
+  const config = new AppConfigService({
+    NODE_ENV: 'test',
+    STORAGE_MOCK: 'true',
+    APP_ENCRYPTION_MASTER_KEY: 'integration-bug02-master-key-32-chars-0000',
+    AUDIT_INTEGRITY_KEY: 'integration-bug02-audit-hmac-key-32-chars-00',
+  });
+  const storage = new ObjectStorageService(config);
+  const deterministicScanner = {
+    async scan(stream) {
+      const matcher = createChunkedEicarMatcher();
+      let infected = false;
+      for await (const chunk of stream) {
+        if (matcher.inspectChunk(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))) {
+          infected = true;
+        }
+      }
+      return infected
+        ? { status: 'INFECTED', virusName: 'Eicar-Test-Signature', durationMs: 1 }
+        : { status: 'CLEAN', virusName: null, durationMs: 1 };
+    },
+  };
+  const ingestion = new DocumentIngestionService(
+    config,
+    new FileValidationService(),
+    new ZipBombGuardService(config),
+    storage,
+    deterministicScanner,
+    new DocumentEncryptionService(new LocalKmsService(config)),
+    new DocumentAuditService(config, dbHarness.prisma),
+    new OrphanCompensationService(storage),
+    dbHarness.prisma,
+  );
+
+  const principal = {
+    userId: rank1Owner.id,
+    sessionId: randomUUID(),
+    username: 'owner.rank1',
+    departmentId: dept.id,
+    roles: ['DOCUMENT_OWNER'],
+    mfa: true,
+  };
+
+  const prevNodeEnv = process.env['NODE_ENV'];
+  process.env['NODE_ENV'] = 'production';
+  try {
+    // 1. Clean new document upload under production fail-closed audit mode
+    const cleanCorrelationId = randomUUID();
+    const cleanOutput = await ingestion.ingestDocument({
+      fileStream: Readable.from([Buffer.from('%PDF-1.5\nClean integration body\n%%EOF')]),
+      rawFilename: 'new_clean_doc.pdf',
+      declaredMime: 'application/pdf',
+      title: 'Tài liệu mới sạch',
+      departmentId: dept.id,
+      classificationLevelId: levelInternal.id,
+      businessCategoryId: categoryActive.id,
+      principal,
+      context: { ip: '10.0.0.21', userAgent: 'bug02-it', correlationId: cleanCorrelationId },
+    });
+    assert.equal(cleanOutput.scanStatus, 'CLEAN');
+
+    const cleanAuditRes = await dbHarness.sql.query(
+      `SELECT action, outcome, document_id, object_id, details
+       FROM audit_logs
+       WHERE correlation_id = $1::uuid
+       ORDER BY chain_sequence ASC`,
+      [cleanCorrelationId],
+    );
+    assert.deepEqual(
+      cleanAuditRes.rows.map((r) => r.action),
+      ['DOCUMENT_UPLOAD_STARTED', 'DOCUMENT_SCAN_RESULT', 'DOCUMENT_UPLOAD_COMPLETED'],
+    );
+    assert.equal(cleanAuditRes.rows[0].document_id, null);
+    assert.equal(cleanAuditRes.rows[0].object_id, cleanOutput.documentId);
+    assert.equal(cleanAuditRes.rows[0].details.prospectiveDocumentId, cleanOutput.documentId);
+    assert.equal(cleanAuditRes.rows[1].document_id, null);
+    assert.equal(cleanAuditRes.rows[1].object_id, cleanOutput.documentId);
+    assert.equal(cleanAuditRes.rows[1].details.prospectiveDocumentId, cleanOutput.documentId);
+    assert.equal(cleanAuditRes.rows[2].document_id, cleanOutput.documentId);
+    assert.equal(cleanAuditRes.rows[2].object_id, cleanOutput.documentId);
+
+    // 2. EICAR malware new upload: quarantined DRAFT persisted first, then MALWARE_DETECTED audit linked via FK
+    const malwareCorrelationId = randomUUID();
+    const eicar = 'X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*';
+    await assert.rejects(
+      () =>
+        ingestion.ingestDocument({
+          fileStream: Readable.from([Buffer.from(`%PDF-1.4\n${eicar}\n%%EOF`)]),
+          rawFilename: 'eicar_demo.pdf',
+          declaredMime: 'application/pdf',
+          title: 'Tệp EICAR thử nghiệm',
+          departmentId: dept.id,
+          principal,
+          context: { ip: '10.0.0.22', userAgent: 'bug02-it', correlationId: malwareCorrelationId },
+        }),
+      (err) => err.response?.errorCode === AppErrorCode.MALWARE_DETECTED,
+    );
+
+    const malwareAuditRes = await dbHarness.sql.query(
+      `SELECT action, outcome, reason_code, document_id, object_id, details
+       FROM audit_logs
+       WHERE correlation_id = $1::uuid
+       ORDER BY chain_sequence ASC`,
+      [malwareCorrelationId],
+    );
+    assert.deepEqual(
+      malwareAuditRes.rows.map((r) => r.action),
+      ['DOCUMENT_UPLOAD_STARTED', 'DOCUMENT_SCAN_RESULT', 'DOCUMENT_UPLOAD_FAILED'],
+    );
+    const quarantinedDocId = malwareAuditRes.rows[0].object_id;
+    assert.equal(malwareAuditRes.rows[0].document_id, null);
+    assert.equal(malwareAuditRes.rows[1].document_id, null);
+    assert.equal(malwareAuditRes.rows[1].object_id, quarantinedDocId);
+    assert.equal(malwareAuditRes.rows[2].reason_code, AppErrorCode.MALWARE_DETECTED);
+    assert.equal(malwareAuditRes.rows[2].document_id, quarantinedDocId);
+    assert.equal(malwareAuditRes.rows[2].object_id, quarantinedDocId);
+
+    const quarantinedDocRow = await dbHarness.sql.query(
+      `SELECT status, discoverable FROM documents WHERE id = $1::uuid`,
+      [quarantinedDocId],
+    );
+    assert.equal(quarantinedDocRow.rows.length, 1);
+    assert.equal(quarantinedDocRow.rows[0].status, 'DRAFT');
+    assert.equal(quarantinedDocRow.rows[0].discoverable, false);
+
+    // 3. Invalid extension new upload: persists DOCUMENT_UPLOAD_FAILED with document_id=NULL & prospectiveDocumentId
+    const invalidCorrelationId = randomUUID();
+    await assert.rejects(
+      () =>
+        ingestion.ingestDocument({
+          fileStream: Readable.from([Buffer.from('MZ fake exe')]),
+          rawFilename: 'evil.exe',
+          declaredMime: 'application/x-msdownload',
+          departmentId: dept.id,
+          principal,
+          context: { ip: '10.0.0.23', userAgent: 'bug02-it', correlationId: invalidCorrelationId },
+        }),
+      (err) => err.response?.errorCode === AppErrorCode.INVALID_FILE_TYPE,
+    );
+
+    const invalidAuditRes = await dbHarness.sql.query(
+      `SELECT action, outcome, reason_code, document_id, object_id, details
+       FROM audit_logs
+       WHERE correlation_id = $1::uuid`,
+      [invalidCorrelationId],
+    );
+    assert.equal(invalidAuditRes.rows.length, 1);
+    assert.equal(invalidAuditRes.rows[0].action, 'DOCUMENT_UPLOAD_FAILED');
+    assert.equal(invalidAuditRes.rows[0].reason_code, AppErrorCode.INVALID_FILE_TYPE);
+    assert.equal(invalidAuditRes.rows[0].document_id, null);
+    assert.ok(invalidAuditRes.rows[0].object_id);
+    assert.equal(
+      invalidAuditRes.rows[0].details.prospectiveDocumentId,
+      invalidAuditRes.rows[0].object_id,
+    );
+
+    // 4. Verify entire DOCUMENT HMAC hash chain remains 100% cryptographically valid
+    const verifier = new AuditVerifierService(
+      new AuditWriterService(config, new AuditRedactionService(), dbHarness.prisma),
+      dbHarness.prisma,
+    );
+    const verification = await verifier.verifyPartition('DOCUMENT', { fullScan: true });
+    assert.equal(verification.valid, true, JSON.stringify(verification.violations));
+    assert.equal(verification.totalChecked, 7);
+  } finally {
+    if (prevNodeEnv === undefined) {
+      delete process.env['NODE_ENV'];
+    } else {
+      process.env['NODE_ENV'] = prevNodeEnv;
+    }
+  }
+});

@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import crypto from 'node:crypto';
 import { Readable } from 'node:stream';
 import { AppErrorCode } from '@sda/contracts';
+import { DocumentAuditService } from '../dist/modules/documents/document-audit.service.js';
 import { DocumentIngestionController } from '../dist/modules/documents/document-ingestion.controller.js';
 import { createSamplePdfBuffer } from './helpers/zip-builder.mjs';
 import { createIngestionHarness } from './helpers/document-ingestion-mocks.mjs';
@@ -354,4 +355,278 @@ test('DocumentIngestionService ABAC Pre-Check: rejects uploader missing required
       err.response.details.missingAttributes.includes('SUBJECT_DEPARTMENT'),
   );
   assert.equal(stream.destroyed, true);
+});
+
+test('DocumentIngestionService & DocumentAuditService [BUG-02]: decouple pre-persistence documentId from objectId/prospectiveDocumentId and persist quarantined document before MALWARE_DETECTED audit', async () => {
+  // 1. DocumentAuditService preserves distinct objectId when documentId is null (and defaults objectId to documentId when omitted)
+  const createdAuditRows = [];
+  const auditMockDb = {
+    $transaction: async (fn) =>
+      fn({
+        $queryRawUnsafe: async () => [{ entry_hash: null, chain_sequence: null }],
+        auditLog: {
+          create: async ({ data }) => {
+            createdAuditRows.push(data);
+            return {
+              id: BigInt(createdAuditRows.length),
+              entry_hash: data.entry_hash,
+              chain_partition: data.chain_partition,
+              chain_sequence: data.chain_sequence,
+            };
+          },
+        },
+      }),
+  };
+  const { config } = createIngestionHarness();
+  const auditService = new DocumentAuditService(config, auditMockDb);
+  const prospectiveId = crypto.randomUUID();
+  const existingId = crypto.randomUUID();
+
+  await auditService.record(
+    {
+      action: 'DOCUMENT_UPLOAD_STARTED',
+      outcome: 'SUCCESS',
+      actorUserId: 401n,
+      actorUsername: 'owner.fk',
+      documentId: null,
+      objectId: prospectiveId,
+      details: { prospectiveDocumentId: prospectiveId },
+    },
+    { ip: '127.0.0.1', correlationId: crypto.randomUUID() },
+  );
+  await auditService.record(
+    {
+      action: 'DOCUMENT_UPLOAD_COMPLETED',
+      outcome: 'SUCCESS',
+      actorUserId: 401n,
+      actorUsername: 'owner.fk',
+      documentId: existingId,
+    },
+    { ip: '127.0.0.1', correlationId: crypto.randomUUID() },
+  );
+
+  assert.equal(createdAuditRows[0].document_id, null);
+  assert.equal(createdAuditRows[0].object_id, prospectiveId);
+  assert.equal(createdAuditRows[0].details.prospectiveDocumentId, prospectiveId);
+  assert.equal(createdAuditRows[1].document_id, existingId);
+  assert.equal(createdAuditRows[1].object_id, existingId);
+
+  // 2. New clean upload: pre-persistence events pass documentId=null + objectId/prospectiveDocumentId, COMPLETED passes documentId=output.documentId
+  {
+    const { ingestion, recordedAudits } = createIngestionHarness();
+    const out = await ingestion.ingestDocument({
+      fileStream: Readable.from([createSamplePdfBuffer('Clean FK test')]),
+      rawFilename: 'clean_fk.pdf',
+      declaredMime: 'application/pdf',
+      principal: {
+        userId: 402n,
+        sessionId: 'sess-clean-fk',
+        username: 'owner.clean',
+        roles: ['DOCUMENT_OWNER'],
+        mfa: true,
+      },
+      context: { ip: '127.0.0.1', correlationId: crypto.randomUUID() },
+    });
+
+    const started = recordedAudits.find((a) => a.action === 'DOCUMENT_UPLOAD_STARTED');
+    const scanned = recordedAudits.find((a) => a.action === 'DOCUMENT_SCAN_RESULT');
+    const completed = recordedAudits.find((a) => a.action === 'DOCUMENT_UPLOAD_COMPLETED');
+
+    assert.equal(started.documentId, null);
+    assert.equal(started.objectId, out.documentId);
+    assert.equal(started.details?.prospectiveDocumentId, out.documentId);
+
+    assert.equal(scanned.documentId, null);
+    assert.equal(scanned.objectId, out.documentId);
+    assert.equal(scanned.details?.prospectiveDocumentId, out.documentId);
+
+    assert.equal(completed.documentId, out.documentId);
+    assert.equal(completed.objectId, out.documentId);
+  }
+
+  // 3. New EICAR upload: recordQuarantinedInfectedVersion MUST run strictly BEFORE DOCUMENT_UPLOAD_FAILED (MALWARE_DETECTED)
+  {
+    const timeline = [];
+    const persistedDocIds = new Set();
+    const malwareDb = {
+      $transaction: async (fn) =>
+        fn({
+          document: {
+            findUnique: async ({ where }) =>
+              persistedDocIds.has(where.id) ? { id: where.id, versions: [] } : null,
+            create: async ({ data }) => {
+              persistedDocIds.add(data.id);
+              timeline.push(`DOC_CREATE:${data.id}`);
+              return data;
+            },
+          },
+          documentVersion: {
+            create: async ({ data }) => {
+              timeline.push(`VER_CREATE:${data.scan_status}`);
+              return data;
+            },
+          },
+        }),
+    };
+    const harness = createIngestionHarness({ mockDb: malwareDb });
+    const origRecord = harness.ingestion.audit.record;
+    harness.ingestion.audit.record = async (event, ctx) => {
+      timeline.push(`AUDIT:${event.action}:${event.documentId ?? 'NULL'}`);
+      if (event.documentId !== null && event.documentId !== undefined) {
+        assert.ok(
+          persistedDocIds.has(event.documentId),
+          `Audit ${event.action} referenced non-existent document_id=${event.documentId} (would violate audit_logs_document_id_fkey)`,
+        );
+      }
+      return origRecord(event, ctx);
+    };
+
+    const eicar = 'X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*';
+    await assert.rejects(
+      () =>
+        harness.ingestion.ingestDocument({
+          fileStream: Readable.from([Buffer.from(`%PDF-1.4\n${eicar}\n%%EOF`)]),
+          rawFilename: 'virus_test.pdf',
+          declaredMime: 'application/pdf',
+          principal: {
+            userId: 403n,
+            sessionId: 'sess-eicar-fk',
+            username: 'owner.eicar',
+            roles: ['DOCUMENT_OWNER'],
+            mfa: true,
+          },
+          context: { ip: '127.0.0.1', correlationId: crypto.randomUUID() },
+        }),
+      (err) => err.response?.errorCode === AppErrorCode.MALWARE_DETECTED,
+    );
+
+    const failedAudit = harness.recordedAudits.find((a) => a.action === 'DOCUMENT_UPLOAD_FAILED');
+    assert.ok(failedAudit);
+    assert.equal(failedAudit.reasonCode, AppErrorCode.MALWARE_DETECTED);
+    assert.ok(failedAudit.documentId !== null && persistedDocIds.has(failedAudit.documentId));
+    assert.equal(failedAudit.objectId, failedAudit.documentId);
+
+    const docCreateIdx = timeline.findIndex((t) => t.startsWith('DOC_CREATE:'));
+    const malwareAuditIdx = timeline.findIndex((t) =>
+      t.startsWith('AUDIT:DOCUMENT_UPLOAD_FAILED:'),
+    );
+    assert.ok(docCreateIdx !== -1 && malwareAuditIdx > docCreateIdx);
+  }
+
+  // 4. Existing document version upload (v2): documentId is already valid across all audit events
+  {
+    const existingDocId = crypto.randomUUID();
+    const v2Db = {
+      document: {
+        findUnique: async ({ where }) =>
+          where.id === existingDocId
+            ? { id: existingDocId, owner_id: 404n, department_id: 1n, status: 'ACTIVE' }
+            : null,
+      },
+      $transaction: async (fn) =>
+        fn({
+          document: {
+            findUnique: async () => ({
+              id: existingDocId,
+              owner_id: 404n,
+              status: 'ACTIVE',
+              current_version_id: 'v1',
+              versions: [{ version_no: 1 }],
+              classification_history: [{ id: 1n }],
+            }),
+            update: async ({ where, data }) => ({ id: where.id, ...data }),
+          },
+          documentVersion: {
+            create: async ({ data }) => ({ id: 'v2', ...data }),
+          },
+        }),
+    };
+    const { ingestion, recordedAudits } = createIngestionHarness({ mockDb: v2Db });
+    await ingestion.ingestDocument({
+      fileStream: Readable.from([createSamplePdfBuffer('Version 2 content')]),
+      rawFilename: 'existing_v2.pdf',
+      declaredMime: 'application/pdf',
+      documentId: existingDocId,
+      principal: {
+        userId: 404n,
+        sessionId: 'sess-v2-fk',
+        username: 'owner.v2',
+        roles: ['DOCUMENT_OWNER'],
+        mfa: true,
+      },
+      context: { ip: '127.0.0.1', correlationId: crypto.randomUUID() },
+    });
+
+    for (const ev of recordedAudits) {
+      assert.equal(ev.documentId, existingDocId);
+      assert.equal(ev.objectId, existingDocId);
+    }
+  }
+
+  // 5. Oversized new upload (FILE_SIZE_EXCEEDED): both STARTED and FAILED use documentId=null + matching objectId/prospectiveDocumentId
+  {
+    const { ingestion, recordedAudits } = createIngestionHarness({
+      configOverrides: { UPLOAD_MAX_FILE_SIZE_BYTES: 1024 },
+    });
+    await assert.rejects(
+      () =>
+        ingestion.ingestDocument({
+          fileStream: Readable.from([Buffer.alloc(2048, 'A')]),
+          rawFilename: 'oversized_new.pdf',
+          declaredMime: 'application/pdf',
+          principal: {
+            userId: 405n,
+            sessionId: 'sess-oversized-fk',
+            username: 'owner.oversized',
+            roles: ['DOCUMENT_OWNER'],
+            mfa: true,
+          },
+          context: { ip: '127.0.0.1', correlationId: crypto.randomUUID() },
+        }),
+      (err) => err.response?.errorCode === AppErrorCode.FILE_SIZE_EXCEEDED,
+    );
+    const started = recordedAudits.find((a) => a.action === 'DOCUMENT_UPLOAD_STARTED');
+    const failed = recordedAudits.find((a) => a.action === 'DOCUMENT_UPLOAD_FAILED');
+    assert.ok(started && failed);
+    assert.equal(started.documentId, null);
+    assert.equal(failed.documentId, null);
+    assert.equal(failed.reasonCode, AppErrorCode.FILE_SIZE_EXCEEDED);
+    assert.ok(started.objectId);
+    assert.equal(failed.objectId, started.objectId);
+    assert.equal(failed.details?.prospectiveDocumentId, started.objectId);
+  }
+
+  // 6. New EICAR upload when quarantine DB insert fails: MALWARE_DETECTED audit falls back to documentId=null instead of violating FK
+  {
+    const failingQuarantineDb = {
+      $transaction: async () => {
+        throw new Error('simulated quarantine db outage');
+      },
+    };
+    const { ingestion, recordedAudits } = createIngestionHarness({ mockDb: failingQuarantineDb });
+    const eicar = 'X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*';
+    await assert.rejects(
+      () =>
+        ingestion.ingestDocument({
+          fileStream: Readable.from([Buffer.from(`%PDF-1.4\n${eicar}\n%%EOF`)]),
+          rawFilename: 'virus_db_fail.pdf',
+          declaredMime: 'application/pdf',
+          principal: {
+            userId: 406n,
+            sessionId: 'sess-eicar-fallback',
+            username: 'owner.eicar.fallback',
+            roles: ['DOCUMENT_OWNER'],
+            mfa: true,
+          },
+          context: { ip: '127.0.0.1', correlationId: crypto.randomUUID() },
+        }),
+      (err) => err.response?.errorCode === AppErrorCode.MALWARE_DETECTED,
+    );
+    const failedAudit = recordedAudits.find((a) => a.action === 'DOCUMENT_UPLOAD_FAILED');
+    assert.ok(failedAudit);
+    assert.equal(failedAudit.reasonCode, AppErrorCode.MALWARE_DETECTED);
+    assert.equal(failedAudit.documentId, null);
+    assert.ok(failedAudit.objectId);
+    assert.equal(failedAudit.details?.prospectiveDocumentId, failedAudit.objectId);
+  }
 });

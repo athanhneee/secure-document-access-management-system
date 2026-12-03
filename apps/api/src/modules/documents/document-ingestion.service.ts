@@ -80,7 +80,10 @@ export class DocumentIngestionService {
     session.tempFilesToDelete.push(spoolFilePath);
 
     try {
-      const targetDocId = input.documentId ?? randomUUID();
+      const existingDocumentId = input.documentId ?? null;
+      const targetDocId = existingDocumentId ?? randomUUID();
+      const prospectiveDocDetails =
+        existingDocumentId === null ? { prospectiveDocumentId: targetDocId } : {};
       let validatedInfo: ValidatedFileInfo;
       try {
         validatedInfo = this.fileValidation.preValidate(input.rawFilename, input.declaredMime);
@@ -93,8 +96,12 @@ export class DocumentIngestionService {
             outcome: 'FAILED',
             actorUserId: input.principal.userId,
             actorUsername: input.principal.username,
-            documentId: targetDocId,
+            documentId: existingDocumentId,
+            objectId: targetDocId,
             reasonCode: AppErrorCode.INVALID_FILE_TYPE,
+            ...(existingDocumentId === null
+              ? { details: { prospectiveDocumentId: targetDocId } }
+              : {}),
           },
           input.context,
         );
@@ -107,8 +114,10 @@ export class DocumentIngestionService {
           outcome: 'SUCCESS',
           actorUserId: input.principal.userId,
           actorUsername: input.principal.username,
-          documentId: targetDocId,
+          documentId: existingDocumentId,
+          objectId: targetDocId,
           details: {
+            ...prospectiveDocDetails,
             originalFilename: validatedInfo.sanitizedFilename,
             mimeType: validatedInfo.mimeType,
           },
@@ -124,8 +133,12 @@ export class DocumentIngestionService {
             outcome: 'FAILED',
             actorUserId: input.principal.userId,
             actorUsername: input.principal.username,
-            documentId: targetDocId,
+            documentId: existingDocumentId,
+            objectId: targetDocId,
             reasonCode,
+            ...(existingDocumentId === null
+              ? { details: { prospectiveDocumentId: targetDocId } }
+              : {}),
           },
           input.context,
         );
@@ -173,6 +186,7 @@ export class DocumentIngestionService {
         session,
         input,
         targetDocId,
+        existingDocumentId,
         spoolFilePath,
         validatedInfo,
         totalBytes: spoolResult.totalBytes,
@@ -240,6 +254,7 @@ export class DocumentIngestionService {
           actorUserId: input.principal.userId,
           actorUsername: input.principal.username,
           documentId: targetDocId,
+          objectId: targetDocId,
           versionNo: finalVersionNo,
           details: {
             versionNo: finalVersionNo,
@@ -257,6 +272,7 @@ export class DocumentIngestionService {
       return {
         documentId: targetDocId,
         versionNo: finalVersionNo,
+        currentVersionNo: finalVersionNo,
         originalFilename: validatedInfo.sanitizedFilename,
         mimeType: validatedInfo.mimeType,
         fileSizeBytes: spoolResult.totalBytes,

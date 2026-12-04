@@ -14,19 +14,34 @@ const REFRESH_CHANNEL_NAME = 'sda_auth_refresh';
 const RECENT_REFRESH_WINDOW_MS = 1_200;
 const PEER_LOCK_TTL_MS = 4_000;
 
+export type RefreshFailureReason = 'session_replaced' | 'session_revoked' | null;
+
 interface RefreshBroadcastMessage {
   type: 'REFRESH_STARTED' | 'REFRESH_COMPLETED';
   senderId: string;
   timestamp: number;
   ok?: boolean;
+  failureReason?: RefreshFailureReason;
 }
 
 let inFlightRefreshPromise: Promise<boolean> | null = null;
 let lastRefreshSuccessAt = 0;
+let lastRefreshFailureReason: RefreshFailureReason = null;
 let peerRefreshActiveUntil = 0;
 let peerWaiters: Array<(ok: boolean) => void> = [];
 let refreshChannel: BroadcastChannel | null = null;
 let channelInitialized = false;
+
+/**
+ * Thuật toán: Truy xuất và xóa nguyên tử nguyên nhân thất bại 401 gần nhất của `POST /auth/refresh`
+ * để phân biệt phiên bị thay thế bởi trình duyệt khác (`session_replaced`) với hết hạn thông thường (`session_revoked`)
+ * và không đăng xuất nhầm khi chỉ gặp lỗi mạng hoặc `503`.
+ */
+export function consumeLastRefreshFailureReason(): RefreshFailureReason {
+  const reason = lastRefreshFailureReason;
+  lastRefreshFailureReason = null;
+  return reason;
+}
 
 const tabInstanceId =
   typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -66,6 +81,9 @@ function getRefreshBroadcastChannel(): BroadcastChannel | null {
         peerRefreshActiveUntil = 0;
         if (payload.ok) {
           lastRefreshSuccessAt = Math.max(lastRefreshSuccessAt, payload.timestamp);
+          lastRefreshFailureReason = null;
+        } else if (payload.failureReason !== undefined) {
+          lastRefreshFailureReason = payload.failureReason;
         }
         settlePeerWaiters(Boolean(payload.ok));
       }
@@ -189,22 +207,44 @@ export async function attemptSessionRefresh(
       });
 
       const completedAt = Date.now();
+      let failureReason: RefreshFailureReason = null;
       if (res.ok) {
         lastRefreshSuccessAt = completedAt;
+        lastRefreshFailureReason = null;
+      } else if (res.status === 401) {
+        failureReason = 'session_revoked';
+        try {
+          const payload = (await res.clone().json()) as {
+            errorCode?: string;
+            code?: string;
+          };
+          const code = String(payload?.errorCode ?? payload?.code ?? '').toUpperCase();
+          if (code === 'SESSION_REPLACED') {
+            failureReason = 'session_replaced';
+          }
+        } catch {
+          // Giữ mặc định session_revoked nếu phản hồi 401 không có thân JSON
+        }
+        lastRefreshFailureReason = failureReason;
+      } else {
+        lastRefreshFailureReason = null;
       }
       broadcastRefreshSignal({
         type: 'REFRESH_COMPLETED',
         senderId: tabInstanceId,
         timestamp: completedAt,
         ok: res.ok,
+        failureReason,
       });
       return res.ok;
     } catch {
+      lastRefreshFailureReason = null;
       broadcastRefreshSignal({
         type: 'REFRESH_COMPLETED',
         senderId: tabInstanceId,
         timestamp: Date.now(),
         ok: false,
+        failureReason: null,
       });
       return false;
     } finally {

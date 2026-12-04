@@ -18,6 +18,12 @@ import { InteractiveHoverButton } from '@/components/ui/interactive-hover-button
 
 const SESSION_SECURITY_POLICIES = [
   {
+    id: 'single-browser',
+    title: 'Duy nhất 1 trình duyệt tại một thời điểm',
+    detail:
+      'Mỗi tài khoản chỉ duy trì tối đa 1 phiên trình duyệt hoạt động; khi đăng nhập mới thành công, trình duyệt cũ sẽ tự động đăng xuất ngay lập tức.',
+  },
+  {
     id: 'auto-expire',
     title: 'Hết hạn tự động',
     detail: 'Khóa phiên khi không hoạt động vượt ngưỡng cho phép.',

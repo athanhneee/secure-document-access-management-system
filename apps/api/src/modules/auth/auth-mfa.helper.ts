@@ -6,7 +6,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { ForbiddenException, HttpException, UnauthorizedException } from '@nestjs/common';
 import QRCode from 'qrcode';
 import type { AuthAuditService } from './auth-audit.service.js';
-import type { AuthRepository } from './auth.repository.js';
+import type { AuthRepository, TerminatedAccessSessionSummary } from './auth.repository.js';
 import type { SessionArtifacts } from './auth.service.js';
 import type { AuthPrincipal, RequestContext } from './auth.types.js';
 import type { LoginRateLimitService } from './login-rate-limit.service.js';
@@ -22,6 +22,7 @@ export {
 } from './auth-mfa-disable.helper.js';
 
 export interface SessionRevocationBroadcastOptions {
+  targetSessionIds?: readonly string[] | undefined;
   excludeSessionId?: string | undefined;
   excludeSessionIds?: readonly string[] | undefined;
 }
@@ -37,6 +38,13 @@ export interface AuthMfaDeps {
   refreshTtl: number;
   onUserSessionsRevoked?:
     | ((userId: bigint, reason: string, options?: SessionRevocationBroadcastOptions) => void)
+    | undefined;
+  onAccessSessionsTerminated?:
+    | ((
+        userId: bigint,
+        sessions: readonly TerminatedAccessSessionSummary[],
+        reason: string,
+      ) => void)
     | undefined;
 }
 
@@ -71,28 +79,79 @@ export async function assertMfaEnrollmentAllowed(
 }
 
 /**
- * Algorithm / Thuật toán: Thăng cấp phiên tiền-MFA thành phiên xác thực đầy đủ, nạp song song hồ sơ người dùng (`profile`)
- * và phát hành Refresh Token & CSRF mới để giao diện bỏ qua lượt gọi thừa `GET /users/me`.
+ * Algorithm / Thuật toán: Thăng cấp phiên tiền-MFA thành phiên xác thực đầy đủ, cưỡng chế trần phiên đồng thời
+ * (`activateMfaSessionWithEviction`) kèm phát SSE `USER_SESSION_REVOKED` tới đúng các trình duyệt cũ bị thu hồi
+ * và nạp song song hồ sơ người dùng (`profile`) để giao diện bỏ qua lượt gọi thừa `GET /users/me`.
  */
 export async function activateVerifiedMfaSessionWithId(
-  deps: Pick<AuthMfaDeps, 'repository' | 'tokens' | 'accessTtl' | 'refreshTtl'>,
+  deps: Pick<
+    AuthMfaDeps,
+    | 'repository'
+    | 'tokens'
+    | 'accessTtl'
+    | 'refreshTtl'
+    | 'onUserSessionsRevoked'
+    | 'onAccessSessionsTerminated'
+  >,
   principal: AuthPrincipal,
-): Promise<{ artifacts: SessionArtifacts; rotatedSessionId: string }> {
+): Promise<{ artifacts: SessionArtifacts; rotatedSessionId: string; evictedIds: string[] }> {
   const refreshToken = deps.tokens.newOpaqueToken();
+  const refreshInput = {
+    id: randomUUID(),
+    hash: deps.tokens.hashOpaqueToken(refreshToken),
+    expiresAt: new Date(Date.now() + deps.refreshTtl * 1_000),
+  };
+  const activationPromise =
+    typeof deps.repository.activateMfaSessionWithEviction === 'function'
+      ? deps.repository.activateMfaSessionWithEviction(
+          principal.sessionId,
+          principal.userId,
+          refreshInput,
+          {
+            onAccessSessionsTerminated: (terminated) =>
+              deps.onAccessSessionsTerminated?.(
+                principal.userId,
+                terminated,
+                'MAX_CONCURRENT_SESSIONS_EXCEEDED',
+              ),
+          },
+        )
+      : (deps.repository.activateMfaSession(
+          principal.sessionId,
+          principal.userId,
+          refreshInput,
+        ) as Promise<string | boolean | null>);
+
   const [activated, userRecord] = await Promise.all([
-    deps.repository.activateMfaSession(principal.sessionId, principal.userId, {
-      id: randomUUID(),
-      hash: deps.tokens.hashOpaqueToken(refreshToken),
-      expiresAt: new Date(Date.now() + deps.refreshTtl * 1_000),
-    }) as Promise<string | boolean | null>,
+    activationPromise,
     typeof deps.repository.findUserById === 'function'
       ? deps.repository.findUserById(principal.userId).catch(() => null)
       : Promise.resolve(null),
   ]);
   if (!activated) throw new UnauthorizedException('Session is no longer valid.');
-  const rotatedSessionId = typeof activated === 'string' ? activated : randomUUID();
+
+  const rotatedSessionId =
+    typeof activated === 'object' && activated !== null
+      ? activated.sessionId
+      : typeof activated === 'string'
+        ? activated
+        : randomUUID();
+  const evictedIds =
+    typeof activated === 'object' && activated !== null && Array.isArray(activated.evictedIds)
+      ? activated.evictedIds
+      : [];
+
+  if (evictedIds.length > 0) {
+    deps.onUserSessionsRevoked?.(principal.userId, 'MAX_CONCURRENT_SESSIONS_EXCEEDED', {
+      targetSessionIds: evictedIds,
+      excludeSessionId: rotatedSessionId,
+      excludeSessionIds: [rotatedSessionId, principal.sessionId],
+    });
+  }
+
   return {
     rotatedSessionId,
+    evictedIds,
     artifacts: {
       accessToken: await deps.tokens.issueAccessToken(principal.userId, rotatedSessionId, true),
       refreshToken,
@@ -109,7 +168,15 @@ export async function activateVerifiedMfaSessionWithId(
 }
 
 export async function activateVerifiedMfaSession(
-  deps: Pick<AuthMfaDeps, 'repository' | 'tokens' | 'accessTtl' | 'refreshTtl'>,
+  deps: Pick<
+    AuthMfaDeps,
+    | 'repository'
+    | 'tokens'
+    | 'accessTtl'
+    | 'refreshTtl'
+    | 'onUserSessionsRevoked'
+    | 'onAccessSessionsTerminated'
+  >,
   principal: AuthPrincipal,
 ): Promise<SessionArtifacts> {
   const { artifacts } = await activateVerifiedMfaSessionWithId(deps, principal);
@@ -183,6 +250,7 @@ export async function executeVerifyMfaEnrollment(
     | 'accessTtl'
     | 'refreshTtl'
     | 'onUserSessionsRevoked'
+    | 'onAccessSessionsTerminated'
   >,
   principal: AuthPrincipal,
   code: string,
@@ -199,10 +267,18 @@ export async function executeVerifyMfaEnrollment(
   await deps.rateLimit.clearAccount(rateKey, 'mfa');
   const recovery = deps.mfa.createRecoveryCodes();
   await deps.repository.enableMfa(pending.id, principal.userId, recovery.hashes);
-  const { artifacts, rotatedSessionId } = await activateVerifiedMfaSessionWithId(deps, principal);
+  const { artifacts, rotatedSessionId, evictedIds } = await activateVerifiedMfaSessionWithId(
+    deps,
+    principal,
+  );
   await revokeOtherUnverifiedSessionsOnMfaEnrollment(deps, principal, rotatedSessionId);
   await deps.audit.record(
-    { action: 'MFA_ENABLED', outcome: 'SUCCESS', actorUserId: principal.userId },
+    {
+      action: 'MFA_ENABLED',
+      outcome: 'SUCCESS',
+      actorUserId: principal.userId,
+      ...(evictedIds.length > 0 ? { details: { evictedSessionsCount: evictedIds.length } } : {}),
+    },
     context,
   );
   return { ...artifacts, recoveryCodes: recovery.plaintext };
@@ -257,7 +333,15 @@ export async function verifyActiveMfaChallenge(
 export async function executeVerifyMfa(
   deps: Pick<
     AuthMfaDeps,
-    'repository' | 'tokens' | 'mfa' | 'rateLimit' | 'audit' | 'accessTtl' | 'refreshTtl'
+    | 'repository'
+    | 'tokens'
+    | 'mfa'
+    | 'rateLimit'
+    | 'audit'
+    | 'accessTtl'
+    | 'refreshTtl'
+    | 'onUserSessionsRevoked'
+    | 'onAccessSessionsTerminated'
   >,
   principal: AuthPrincipal,
   code: string | undefined,
@@ -275,12 +359,17 @@ export async function executeVerifyMfa(
     );
     throw new UnauthorizedException('MFA verification failed.');
   }
-  const [, artifacts] = await Promise.all([
+  const [, { artifacts, evictedIds }] = await Promise.all([
     deps.rateLimit.clearAccount(rateKey, 'mfa'),
-    activateVerifiedMfaSession(deps, principal),
+    activateVerifiedMfaSessionWithId(deps, principal),
   ]);
   await deps.audit.record(
-    { action: 'MFA_VERIFY', outcome: 'SUCCESS', actorUserId: principal.userId },
+    {
+      action: 'MFA_VERIFY',
+      outcome: 'SUCCESS',
+      actorUserId: principal.userId,
+      ...(evictedIds.length > 0 ? { details: { evictedSessionsCount: evictedIds.length } } : {}),
+    },
     context,
   );
   return artifacts;

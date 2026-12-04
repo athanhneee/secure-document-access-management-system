@@ -15,12 +15,14 @@ import {
   type RequestContext,
 } from './auth.types.js';
 import {
-  activateMfaAuthSession,
+  activateMfaAuthSessionWithEviction,
   completeAuthLoginSession,
   createAuthSession,
   revokeAllUserSessions,
   revokeSingleSession,
   rotateSessionRefreshToken,
+  type ActivateMfaSessionOptions,
+  type ActivateMfaSessionResult,
   type RotationResult,
   type SessionTokensInput,
 } from './auth-session.repository.js';
@@ -63,7 +65,13 @@ import {
   recordUserLoginFailure,
 } from './auth-user.repository.js';
 
-export type { RotationResult, SessionTokensInput } from './auth-session.repository.js';
+export type {
+  ActivateMfaSessionOptions,
+  ActivateMfaSessionResult,
+  RotationResult,
+  SessionTokensInput,
+  TerminatedAccessSessionSummary,
+} from './auth-session.repository.js';
 
 @Injectable()
 export class AuthRepository {
@@ -138,7 +146,7 @@ export class AuthRepository {
     });
   }
 
-  async createSession(input: SessionTokensInput): Promise<void> {
+  async createSession(input: SessionTokensInput): Promise<string[]> {
     const evictedIds = await createAuthSession(this.database, {
       ...input,
       maxConcurrentSessions: input.maxConcurrentSessions ?? this.maxConcurrentSessions,
@@ -149,16 +157,20 @@ export class AuthRepository {
         this.stateStore.bumpNamespaceEpoch(`auth-user:${input.userId.toString()}`),
       ]);
     }
+    return evictedIds;
   }
 
   /**
    * Thuật toán: Gộp cập nhật `last_login_at`, khởi tạo phiên và ghi kiểm toán `AUTH` trong cùng 1 giao dịch DB,
-   * sau đó xóa song song đệm phiên cũ bị thu hồi (nếu vượt trần phiên đồng thời).
+   * sau đó xóa song song đệm phiên cũ bị thu hồi (nếu vượt trần phiên đồng thời) và trả về danh sách `evictedIds` để phát SSE tức thì.
    */
   async completeLoginSession(
     input: SessionTokensInput,
-    recordAuditInTx: (transaction: Prisma.TransactionClient) => Promise<void>,
-  ): Promise<void> {
+    recordAuditInTx: (
+      transaction: Prisma.TransactionClient,
+      evictedSessionIds?: readonly string[],
+    ) => Promise<void>,
+  ): Promise<string[]> {
     const evictedIds = await completeAuthLoginSession(
       this.database,
       {
@@ -173,6 +185,41 @@ export class AuthRepository {
         this.stateStore.bumpNamespaceEpoch(`auth-user:${input.userId.toString()}`),
       ]);
     }
+    return evictedIds;
+  }
+
+  /**
+   * Thuật toán: Nâng bậc phiên MFA kèm cưỡng chế trần phiên đồng thời (`maxConcurrentSessions`),
+   * vô hiệu hóa tức thì đệm L1/L2 của cả phiên tiền-MFA cũ lẫn toàn bộ phiên trình duyệt cũ bị thu hồi.
+   */
+  async activateMfaSessionWithEviction(
+    sessionId: string,
+    userId: bigint,
+    refresh: { id: string; hash: string; expiresAt: Date },
+    options?: Pick<ActivateMfaSessionOptions, 'onAccessSessionsTerminated'>,
+  ): Promise<ActivateMfaSessionResult | null> {
+    const result = await activateMfaAuthSessionWithEviction(
+      this.database,
+      sessionId,
+      userId,
+      refresh,
+      {
+        maxConcurrentSessions: this.maxConcurrentSessions,
+        ...(options?.onAccessSessionsTerminated
+          ? { onAccessSessionsTerminated: options.onAccessSessionsTerminated }
+          : {}),
+      },
+    );
+    if (result) {
+      await Promise.all([
+        this.stateStore.deleteKey('auth-session', sessionId),
+        ...result.evictedIds.map((evictedId) =>
+          this.stateStore.deleteKey('auth-session', evictedId),
+        ),
+        this.stateStore.bumpNamespaceEpoch(`auth-user:${userId.toString()}`),
+      ]);
+    }
+    return result;
   }
 
   async activateMfaSession(
@@ -180,9 +227,8 @@ export class AuthRepository {
     userId: bigint,
     refresh: { id: string; hash: string; expiresAt: Date },
   ): Promise<string | null> {
-    const newSessionId = await activateMfaAuthSession(this.database, sessionId, userId, refresh);
-    if (newSessionId) await this.invalidateSessionCache(userId, sessionId);
-    return newSessionId;
+    const result = await this.activateMfaSessionWithEviction(sessionId, userId, refresh);
+    return result?.sessionId ?? null;
   }
 
   async rotateRefreshToken(

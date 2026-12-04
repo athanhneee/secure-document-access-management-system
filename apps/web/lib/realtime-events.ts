@@ -1,7 +1,7 @@
 'use client';
 
-import { API_BASE_URL, getCsrfToken } from './api-client';
-import { attemptSessionRefresh } from './api-refresh';
+import { API_BASE_URL, emitSessionExpired, getCsrfToken } from './api-client';
+import { attemptSessionRefresh, consumeLastRefreshFailureReason } from './api-refresh';
 
 export type RealtimeEventType =
   | 'NOTIFICATION_CREATED'
@@ -223,6 +223,12 @@ class RealtimeEventsClient {
               this.retryDelayMs = INITIAL_RETRY_MS;
               this.clearReconnectTimer();
               this.ensureConnected();
+              return;
+            }
+            const failureReason = consumeLastRefreshFailureReason();
+            if (failureReason === 'session_replaced' || failureReason === 'session_revoked') {
+              this.disconnect();
+              emitSessionExpired(failureReason);
               return;
             }
             this.scheduleReconnect();

@@ -10,9 +10,16 @@ import {
   normalizeValidInetAddress,
   revokeTokenFamily,
 } from './auth-sessions-management.helper.js';
+import {
+  acquireUserSessionRowLock,
+  revokeStalePreMfaSessions,
+  terminateActiveAccessSessionsForEvictedUser,
+  type TerminatedAccessSessionSummary,
+} from './auth-single-session.helper.js';
 import { MFA_REQUIRED_ROLES, type AuthUser, type RequestContext } from './auth.types.js';
 
 export { normalizeValidInetAddress, revokeTokenFamily };
+export type { TerminatedAccessSessionSummary };
 
 type PrismaClient = ReturnType<typeof getDatabaseClient>;
 
@@ -25,8 +32,20 @@ export interface SessionTokensInput {
   refreshExpiresAt?: Date | undefined;
   sessionExpiresAt: Date;
   mfaVerified: boolean;
+  preMfa?: boolean | undefined;
   maxConcurrentSessions?: number | undefined;
+  onAccessSessionsTerminated?: ((sessions: TerminatedAccessSessionSummary[]) => void) | undefined;
   context: RequestContext;
+}
+
+export interface ActivateMfaSessionOptions {
+  maxConcurrentSessions?: number | undefined;
+  onAccessSessionsTerminated?: ((sessions: TerminatedAccessSessionSummary[]) => void) | undefined;
+}
+
+export interface ActivateMfaSessionResult {
+  sessionId: string;
+  evictedIds: string[];
 }
 
 export interface RotateRefreshOptions {
@@ -42,28 +61,50 @@ export type RotationResult =
       kind: 'invalid' | 'disabled' | 'locked';
       userId?: bigint | undefined;
       sessionId?: string | undefined;
+      revocationReason?: string | null | undefined;
     };
 
 /**
- * Algorithm / Thuật toán: Gộp nguyên tử cập nhật đăng nhập thành công (`last_login_at`), cưỡng chế trần phiên,
+ * Algorithm / Thuật toán: Gộp nguyên tử cập nhật đăng nhập thành công (`last_login_at`, đồng thời khóa hàng `users` để tuần tự hóa đăng nhập song song),
+ * cưỡng chế trần phiên (bảo toàn phiên MFA hợp lệ khi phiên mới còn ở trạng thái tiền-MFA), chấm dứt phiên đọc tài liệu cũ khi trần bằng 1,
  * tạo phiên/Refresh Token và ghi chuỗi băm kiểm toán `AUTH` vào đúng 1 giao dịch PostgreSQL duy nhất.
  */
 export async function completeAuthLoginSession(
   database: PrismaClient,
   input: SessionTokensInput,
-  recordAuditInTx: (transaction: Prisma.TransactionClient) => Promise<void>,
+  recordAuditInTx: (
+    transaction: Prisma.TransactionClient,
+    evictedSessionIds?: readonly string[],
+  ) => Promise<void>,
 ): Promise<string[]> {
-  return database.$transaction(async (transaction) => {
+  let terminatedAccessSessions: TerminatedAccessSessionSummary[] = [];
+  const evictedIds = await database.$transaction(async (transaction) => {
+    terminatedAccessSessions = [];
     const now = new Date();
-    const [, evictedIds] = await Promise.all([
-      transaction.user.update({
-        where: { id: input.userId },
-        data: { failed_login_count: 0, locked_until: null, last_login_at: now },
-      }),
-      typeof input.maxConcurrentSessions === 'number' && input.maxConcurrentSessions > 0
-        ? enforceConcurrentSessionLimit(transaction, input.userId, input.maxConcurrentSessions, now)
-        : Promise.resolve([] as string[]),
-    ]);
+    // Khóa hàng `users` trước khi kiểm tra/thu hồi phiên song song để triệt tiêu race condition đăng nhập cùng lúc từ 2 trình duyệt.
+    await transaction.user.update({
+      where: { id: input.userId },
+      data: { failed_login_count: 0, locked_until: null, last_login_at: now },
+    });
+    let evicted: string[] = [];
+    if (input.preMfa) {
+      await revokeStalePreMfaSessions(transaction, input.userId);
+    } else if (typeof input.maxConcurrentSessions === 'number' && input.maxConcurrentSessions > 0) {
+      evicted = await enforceConcurrentSessionLimit(
+        transaction,
+        input.userId,
+        input.maxConcurrentSessions,
+        now,
+      );
+      if (input.maxConcurrentSessions === 1 && evicted.length > 0) {
+        terminatedAccessSessions = await terminateActiveAccessSessionsForEvictedUser(
+          transaction,
+          input.userId,
+          now,
+          'MAX_CONCURRENT_SESSIONS_EXCEEDED',
+        );
+      }
+    }
     const validIp = normalizeValidInetAddress(input.context.ip);
     const initialUserAgent = input.context.userAgent ?? null;
     await transaction.authSession.create({
@@ -79,7 +120,7 @@ export async function completeAuthLoginSession(
         expires_at: input.sessionExpiresAt,
       },
     });
-    const postSessionOps: Promise<unknown>[] = [recordAuditInTx(transaction)];
+    const postSessionOps: Promise<unknown>[] = [recordAuditInTx(transaction, evicted)];
     if (input.refreshTokenId && input.refreshTokenHash && input.refreshExpiresAt) {
       postSessionOps.push(
         transaction.refreshToken.create({
@@ -94,28 +135,46 @@ export async function completeAuthLoginSession(
       );
     }
     await Promise.all(postSessionOps);
-    return evictedIds;
+    return evicted;
   });
+  if (terminatedAccessSessions.length > 0) {
+    input.onAccessSessionsTerminated?.(terminatedAccessSessions);
+  }
+  return evictedIds;
 }
 
 /**
- * Algorithm / Thuật toán: Khởi tạo nguyên tử phiên xác thực, cưỡng chế trần phiên đồng thời và lưu Refresh Token gốc của họ token.
+ * Algorithm / Thuật toán: Khởi tạo nguyên tử phiên xác thực có khóa hàng người dùng `FOR UPDATE`, cưỡng chế trần phiên đồng thời
+ * (bảo toàn phiên MFA hiện hành nếu là phiên tiền-MFA) và lưu Refresh Token gốc của họ token.
  */
 export async function createAuthSession(
   database: PrismaClient,
   input: SessionTokensInput,
 ): Promise<string[]> {
-  return database.$transaction(async (transaction) => {
+  let terminatedAccessSessions: TerminatedAccessSessionSummary[] = [];
+  const evictedIds = await database.$transaction(async (transaction) => {
+    terminatedAccessSessions = [];
     const now = new Date();
-    const evictedIds =
-      typeof input.maxConcurrentSessions === 'number' && input.maxConcurrentSessions > 0
-        ? await enforceConcurrentSessionLimit(
-            transaction,
-            input.userId,
-            input.maxConcurrentSessions,
-            now,
-          )
-        : [];
+    await acquireUserSessionRowLock(transaction, input.userId);
+    let evicted: string[] = [];
+    if (input.preMfa) {
+      await revokeStalePreMfaSessions(transaction, input.userId);
+    } else if (typeof input.maxConcurrentSessions === 'number' && input.maxConcurrentSessions > 0) {
+      evicted = await enforceConcurrentSessionLimit(
+        transaction,
+        input.userId,
+        input.maxConcurrentSessions,
+        now,
+      );
+      if (input.maxConcurrentSessions === 1 && evicted.length > 0) {
+        terminatedAccessSessions = await terminateActiveAccessSessionsForEvictedUser(
+          transaction,
+          input.userId,
+          now,
+          'MAX_CONCURRENT_SESSIONS_EXCEEDED',
+        );
+      }
+    }
     const validIp = normalizeValidInetAddress(input.context.ip);
     const initialUserAgent = input.context.userAgent ?? null;
     await transaction.authSession.create({
@@ -142,22 +201,30 @@ export async function createAuthSession(
         },
       });
     }
-    return evictedIds;
+    return evicted;
   });
+  if (terminatedAccessSessions.length > 0) {
+    input.onAccessSessionsTerminated?.(terminatedAccessSessions);
+  }
+  return evictedIds;
 }
 
 /**
- * Algorithm / Thuật toán: Xoay mới định danh phiên (`sessionId`) và họ token (`token_family_id`) khi thăng cấp MFA.
- * Mục đích: Chống Session Fixation giữa giai đoạn tiền-MFA và hậu-MFA, đồng thời thu hồi triệt để mọi Refresh Token cũ cùng họ.
+ * Algorithm / Thuật toán: Xoay mới định danh phiên (`sessionId`) và họ token (`token_family_id`) khi thăng cấp MFA có khóa hàng `users FOR UPDATE`,
+ * đồng thời cưỡng chế trần phiên đồng thời (`maxConcurrentSessions`) để thu hồi ngay mọi phiên trên trình duyệt cũ sau khi xác thực bước 2 thành công.
  */
-export async function activateMfaAuthSession(
+export async function activateMfaAuthSessionWithEviction(
   database: PrismaClient,
   sessionId: string,
   userId: bigint,
   refresh: { id: string; hash: string; expiresAt: Date },
-): Promise<string | null> {
-  return database.$transaction(async (transaction) => {
+  options?: ActivateMfaSessionOptions,
+): Promise<ActivateMfaSessionResult | null> {
+  let terminatedAccessSessions: TerminatedAccessSessionSummary[] = [];
+  const result = await database.$transaction(async (transaction) => {
+    terminatedAccessSessions = [];
     const now = new Date();
+    await acquireUserSessionRowLock(transaction, userId);
     const session = await transaction.authSession.findFirst({
       where: { id: sessionId, user_id: userId, status: 'ACTIVE', expires_at: { gt: now } },
     });
@@ -180,6 +247,20 @@ export async function activateMfaAuthSession(
         revocation_reason: 'MFA_SESSION_ROTATED',
       },
     });
+
+    const maxConcurrent = options?.maxConcurrentSessions;
+    const evictedIds =
+      typeof maxConcurrent === 'number' && maxConcurrent > 0
+        ? await enforceConcurrentSessionLimit(transaction, userId, maxConcurrent, now, sessionId)
+        : [];
+    if (maxConcurrent === 1 && evictedIds.length > 0) {
+      terminatedAccessSessions = await terminateActiveAccessSessionsForEvictedUser(
+        transaction,
+        userId,
+        now,
+        'MAX_CONCURRENT_SESSIONS_EXCEEDED',
+      );
+    }
 
     const newSessionId = randomUUID();
     const newFamilyId = randomUUID();
@@ -213,8 +294,32 @@ export async function activateMfaAuthSession(
       },
     });
 
-    return newSessionId;
+    return { sessionId: newSessionId, evictedIds };
   });
+  if (result && terminatedAccessSessions.length > 0) {
+    options?.onAccessSessionsTerminated?.(terminatedAccessSessions);
+  }
+  return result;
+}
+
+/**
+ * Algorithm / Thuật toán: Xoay mới định danh phiên (`sessionId`) và họ token (`token_family_id`) khi thăng cấp MFA (bản tương thích ngược trả `sessionId`).
+ */
+export async function activateMfaAuthSession(
+  database: PrismaClient,
+  sessionId: string,
+  userId: bigint,
+  refresh: { id: string; hash: string; expiresAt: Date },
+  options?: ActivateMfaSessionOptions,
+): Promise<string | null> {
+  const result = await activateMfaAuthSessionWithEviction(
+    database,
+    sessionId,
+    userId,
+    refresh,
+    options,
+  );
+  return result?.sessionId ?? null;
 }
 
 /**
@@ -304,7 +409,12 @@ export async function rotateSessionRefreshToken(
       return { kind: 'reuse', userId: session.user_id, sessionId: session.id, alertId };
     }
     if (current.revoked_at !== null && current.revoked_at !== undefined) {
-      return { kind: 'invalid', userId: session.user_id, sessionId: session.id };
+      return {
+        kind: 'invalid',
+        userId: session.user_id,
+        sessionId: session.id,
+        revocationReason: current.revocation_reason ?? session.revocation_reason ?? null,
+      };
     }
     if (current.expires_at <= now || session.expires_at <= now || session.status !== 'ACTIVE') {
       if (session.status === 'ACTIVE' && session.expires_at <= now) {
@@ -316,7 +426,12 @@ export async function rotateSessionRefreshToken(
           now,
         );
       }
-      return { kind: 'invalid', userId: session.user_id, sessionId: session.id };
+      return {
+        kind: 'invalid',
+        userId: session.user_id,
+        sessionId: session.id,
+        revocationReason: current.revocation_reason ?? session.revocation_reason ?? null,
+      };
     }
     if (
       typeof options?.idleTtlSeconds === 'number' &&
@@ -380,7 +495,12 @@ export async function rotateSessionRefreshToken(
         latest.revocation_reason === 'ROTATED' ||
         latest.revocation_reason === 'REFRESH_REUSE';
       if (!confirmedReuse) {
-        return { kind: 'invalid', userId: session.user_id, sessionId: session.id };
+        return {
+          kind: 'invalid',
+          userId: session.user_id,
+          sessionId: session.id,
+          revocationReason: latest.revocation_reason ?? session.revocation_reason ?? null,
+        };
       }
       await revokeTokenFamily(transaction, current.token_family_id, session.id, 'REFRESH_REUSE');
       const alertId = await recordRefreshReuseAlert(

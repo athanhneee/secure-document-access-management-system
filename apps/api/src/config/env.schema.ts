@@ -143,7 +143,7 @@ export const EnvSchema = z
     AUTH_REFRESH_TTL_SECONDS: defaultedCoercedInt(604_800, 3600, 2_592_000),
     AUTH_SESSION_IDLE_TTL_SECONDS: defaultedCoercedInt(28_800, 300, 604_800),
     AUTH_SESSION_TOUCH_INTERVAL_SECONDS: defaultedCoercedInt(60, 10, 900),
-    AUTH_MAX_CONCURRENT_SESSIONS: defaultedCoercedInt(10, 1, 100),
+    AUTH_MAX_CONCURRENT_SESSIONS: defaultedCoercedInt(1, 1, 100),
     AUTH_RESET_TTL_SECONDS: defaultedCoercedInt(900, 300, 3600),
     AUTH_AUDIT_HMAC_KEY: defaultedNonEmptyString(
       'local-only-audit-hmac-key-not-for-production',

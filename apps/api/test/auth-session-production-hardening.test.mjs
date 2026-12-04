@@ -300,5 +300,5 @@ test('TRUST_PROXY accepts combined strict presets (loopback,uniquelocal) in prod
   assert.equal(validated.TRUST_PROXY, 'loopback,uniquelocal');
   assert.equal(validated.AUTH_SESSION_IDLE_TTL_SECONDS, 28_800);
   assert.equal(validated.AUTH_SESSION_TOUCH_INTERVAL_SECONDS, 60);
-  assert.equal(validated.AUTH_MAX_CONCURRENT_SESSIONS, 10);
+  assert.equal(validated.AUTH_MAX_CONCURRENT_SESSIONS, 1);
 });

@@ -116,6 +116,30 @@ export function resolveAuthorizedRedirectPath(
   return safeRedirect;
 }
 
+export type SessionExpireReason = 'locked' | 'disabled' | 'session_revoked' | 'session_replaced';
+
+const AUTH_SESSION_BROADCAST_CHANNEL = 'sda_auth_session';
+const authTabInstanceId =
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `auth-tab-${Date.now()}`;
+
+interface AuthSessionBroadcastMessage {
+  type: 'SESSION_EXPIRED' | 'LOGOUT';
+  senderId: string;
+  reason?: SessionExpireReason;
+}
+
+/**
+ * Thuật toán: Xóa cookie `sda_csrf` phía trình duyệt (non-HttpOnly) khi phiên đã bị thu hồi hoặc thay thế
+ * nhằm ngắt kết nối lại SSE vô ích và tránh gửi yêu cầu 401 dư thừa khi tải lại `/login`.
+ */
+function clearClientCsrfCookie(): void {
+  if (typeof document === 'undefined') return;
+  document.cookie = 'sda_csrf=; Path=/; Max-Age=0; SameSite=Strict';
+  document.cookie = 'sda_csrf=; Path=/api/v1; Max-Age=0; SameSite=Strict';
+}
+
 interface AuthContextValue {
   user: AuthUser | null;
   activeRole: RoleType | null;
@@ -123,6 +147,7 @@ interface AuthContextValue {
   isLoading: boolean;
   isAuthenticated: boolean;
   mfaPending: boolean;
+  lastExpireReason: SessionExpireReason | null;
   setActiveRole: (role: RoleType) => void;
   hydrateUser: (nextUser: AuthUser | null) => void;
   refreshUser: () => Promise<AuthUser | null>;
@@ -145,6 +170,7 @@ const AuthContext = createContext<AuthContextValue | undefined>(undefined);
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [mfaPending, setMfaPending] = useState(false);
+  const [lastExpireReason, setLastExpireReason] = useState<SessionExpireReason | null>(null);
   const [roleOverride, setRoleOverride] = useState<{
     role: RoleType;
     fromPath: string | null;
@@ -157,6 +183,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     try {
       const data = await apiClient<AuthUser>('/users/me');
       setMfaPending(false);
+      setLastExpireReason(null);
       setUser(data);
       return data;
     } catch (err) {
@@ -176,7 +203,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     (nextUser: AuthUser | null) => {
       setUser(nextUser);
       setMfaPending(false);
-      if (!nextUser) {
+      if (nextUser) {
+        setLastExpireReason(null);
+      } else {
         setRoleOverride(null);
       }
       setIsLoading(false);
@@ -193,14 +222,29 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [refreshUser],
   );
 
+  const broadcastAuthSessionEvent = useCallback((message: AuthSessionBroadcastMessage) => {
+    if (typeof window === 'undefined' || typeof BroadcastChannel === 'undefined') return;
+    try {
+      const channel = new BroadcastChannel(AUTH_SESSION_BROADCAST_CHANNEL);
+      channel.postMessage(message);
+      channel.close();
+    } catch {
+      // Bỏ qua nếu trình duyệt chặn BroadcastChannel
+    }
+  }, []);
+
   const forceExpireSession = useCallback(
-    (reason: 'locked' | 'disabled' | 'session_revoked' | 'mfa_required') => {
+    (
+      reason: SessionExpireReason | 'mfa_required',
+      options?: { broadcast?: boolean | undefined },
+    ) => {
       disconnectRealtimeStream();
       clearNotificationMemoryCache();
       setUser(null);
       setRoleOverride(null);
       if (reason === 'mfa_required') {
         setMfaPending(true);
+        setLastExpireReason(null);
         // BUG-036: Tuyệt đối giữ nguyên URL hiện tại khi đang đứng ở `/mfa...` (bảo toàn ?enroll=1&method=totp&redirect=...)
         if (!pathname?.startsWith('/mfa')) {
           const currentTarget =
@@ -220,7 +264,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }
         return;
       }
+      clearClientCsrfCookie();
       setMfaPending(false);
+      setLastExpireReason(reason);
+      if (options?.broadcast !== false) {
+        broadcastAuthSessionEvent({
+          type: 'SESSION_EXPIRED',
+          senderId: authTabInstanceId,
+          reason,
+        });
+      }
       if (
         pathname === '/' ||
         pathname === '/forgot-password' ||
@@ -231,15 +284,64 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
       router.replace(`/login?reason=${reason}`);
     },
-    [pathname, router],
+    [broadcastAuthSessionEvent, pathname, router],
   );
 
-  // BUG-036: Đăng ký kênh lắng nghe 401 ngay khi mount AuthProvider để không đánh rơi tín hiệu mfa_required lúc F5 khởi tải.
+  // BUG-036: Đăng ký kênh lắng nghe 401 ngay khi mount AuthProvider để không đánh rơi tín hiệu mfa_required hoặc session_replaced lúc F5 khởi tải.
   useEffect(() => {
     return subscribeSessionExpired((reason) => {
-      forceExpireSession(reason === 'mfa_required' ? 'mfa_required' : 'session_revoked');
+      if (reason === 'mfa_required') {
+        forceExpireSession('mfa_required');
+      } else if (reason === 'session_replaced') {
+        forceExpireSession('session_replaced');
+      } else {
+        forceExpireSession('session_revoked');
+      }
     });
   }, [forceExpireSession]);
+
+  /**
+   * Thuật toán: Đồng bộ cưỡng chế đăng xuất tức thì giữa mọi tab trong cùng một trình duyệt qua `BroadcastChannel('sda_auth_session')`
+   * để đảm bảo khi 1 tab nhận tín hiệu thu hồi phiên hoặc bấm Đăng xuất, mọi tab nền khác của trình duyệt đó cũng đóng ngay.
+   */
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof BroadcastChannel === 'undefined') {
+      return;
+    }
+    let channel: BroadcastChannel | null = null;
+    try {
+      channel = new BroadcastChannel(AUTH_SESSION_BROADCAST_CHANNEL);
+      channel.onmessage = (event: MessageEvent<AuthSessionBroadcastMessage>) => {
+        const msg = event.data;
+        if (!msg || typeof msg !== 'object' || msg.senderId === authTabInstanceId) {
+          return;
+        }
+        if (msg.type === 'SESSION_EXPIRED') {
+          forceExpireSession(msg.reason ?? 'session_revoked', { broadcast: false });
+        } else if (msg.type === 'LOGOUT') {
+          disconnectRealtimeStream();
+          clearNotificationMemoryCache();
+          clearClientCsrfCookie();
+          setUser(null);
+          setMfaPending(false);
+          setLastExpireReason(null);
+          setRoleOverride(null);
+          if (pathname && pathname !== '/' && pathname !== '/login') {
+            router.replace('/login');
+          }
+        }
+      };
+    } catch {
+      channel = null;
+    }
+    return () => {
+      try {
+        channel?.close();
+      } catch {
+        // Bỏ qua lỗi khi đóng BroadcastChannel
+      }
+    };
+  }, [forceExpireSession, pathname, router]);
 
   useEffect(() => {
     if (!getCsrfToken()) {
@@ -251,7 +353,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [refreshUser]);
 
   /**
-   * Thuật toán: Cưỡng Chế Đăng Xuất Tức Thì Khi Tài Khoản Bị Khóa/Vô Hiệu Qua SSE `USER_SESSION_REVOKED` (`AuthProvider`)
+   * Thuật toán: Cưỡng Chế Đăng Xuất Tức Thì Khi Tài Khoản Bị Khóa/Vô Hiệu Hoặc Đăng Nhập Ở Trình Duyệt Khác Qua SSE `USER_SESSION_REVOKED` (`AuthProvider`)
    */
   const authenticatedUserId = user?.id ?? null;
   useEffect(() => {
@@ -268,10 +370,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return;
       }
       const status = String(event.payload?.status ?? '').toUpperCase();
+      const reason = String(event.payload?.reason ?? '').toUpperCase();
       if (status === 'DISABLED') {
         forceExpireSession('disabled');
       } else if (status === 'LOCKED') {
         forceExpireSession('locked');
+      } else if (reason === 'MAX_CONCURRENT_SESSIONS_EXCEEDED') {
+        forceExpireSession('session_replaced');
       } else {
         forceExpireSession('session_revoked');
       }
@@ -324,12 +429,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // Đảm bảo vẫn dọn sạch trạng thái phiên phía client nếu mất mạng
     } finally {
+      clearClientCsrfCookie();
+      broadcastAuthSessionEvent({ type: 'LOGOUT', senderId: authTabInstanceId });
       setUser(null);
       setMfaPending(false);
+      setLastExpireReason(null);
       setRoleOverride(null);
       router.replace('/login');
     }
-  }, [router]);
+  }, [broadcastAuthSessionEvent, router]);
 
   const hasPermission = useCallback(
     (permission: string) => checkEffectivePermission(user, permission),
@@ -371,6 +479,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       isLoading,
       isAuthenticated: Boolean(user),
       mfaPending,
+      lastExpireReason,
       setActiveRole,
       hydrateUser,
       refreshUser,
@@ -386,6 +495,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       accessiblePortals,
       isLoading,
       mfaPending,
+      lastExpireReason,
       setActiveRole,
       hydrateUser,
       refreshUser,

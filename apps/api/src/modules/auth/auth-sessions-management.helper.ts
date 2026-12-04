@@ -38,7 +38,7 @@ const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 
 export const MAX_LISTED_ACTIVE_SESSIONS = 50;
 export const DEFAULT_AUTH_SESSION_IDLE_TTL_SECONDS = 28_800;
-export const DEFAULT_MAX_CONCURRENT_SESSIONS = 10;
+export const DEFAULT_MAX_CONCURRENT_SESSIONS = 1;
 
 export interface ActiveAuthSessionItem {
   id: string;
@@ -118,6 +118,7 @@ export async function enforceConcurrentSessionLimit(
   userId: bigint,
   maxConcurrentSessions: number,
   now: Date = new Date(),
+  excludeSessionId?: string,
 ): Promise<string[]> {
   if (
     !Number.isFinite(maxConcurrentSessions) ||
@@ -132,13 +133,17 @@ export async function enforceConcurrentSessionLimit(
       user_id: userId,
       status: 'ACTIVE',
       expires_at: { gt: now },
+      ...(excludeSessionId ? { id: { not: excludeSessionId } } : {}),
     },
     orderBy: [{ last_seen_at: 'desc' }, { created_at: 'desc' }],
   });
-  if (activeSessions.length <= keepCount) {
+  const eligibleSessions = excludeSessionId
+    ? activeSessions.filter((session) => session.id !== excludeSessionId)
+    : activeSessions;
+  if (eligibleSessions.length <= keepCount) {
     return [];
   }
-  const toEvict = activeSessions.slice(keepCount);
+  const toEvict = eligibleSessions.slice(keepCount);
   const evictedIds: string[] = [];
   for (const session of toEvict) {
     await revokeTokenFamily(

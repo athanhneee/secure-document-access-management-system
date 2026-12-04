@@ -1,5 +1,9 @@
 import { localizeApiErrorMessage } from './api-error-messages';
-import { attemptSessionRefresh, isRefreshExcludedEndpoint } from './api-refresh';
+import {
+  attemptSessionRefresh,
+  consumeLastRefreshFailureReason,
+  isRefreshExcludedEndpoint,
+} from './api-refresh';
 
 /**
  * Thuật toán: Chuẩn Hóa Điểm Cuối Cùng Nguồn `/api/v1`, Xoay Vòng Phiên `401` Đơn Luồng Liên Tab, Việt Hóa Lỗi & Xác Thực Chữ Ký PDF (`api-client`)
@@ -140,7 +144,7 @@ export class ApiError extends Error {
   }
 }
 
-export type SessionExpiredReason = 'session_revoked' | 'mfa_required';
+export type SessionExpiredReason = 'session_revoked' | 'session_replaced' | 'mfa_required';
 export type SessionExpiredListener = (reason: SessionExpiredReason) => void;
 const sessionExpiredListeners = new Set<SessionExpiredListener>();
 
@@ -154,7 +158,7 @@ export function subscribeSessionExpired(listener: SessionExpiredListener): () =>
   };
 }
 
-function emitSessionExpired(reason: SessionExpiredReason = 'session_revoked'): void {
+export function emitSessionExpired(reason: SessionExpiredReason = 'session_revoked'): void {
   for (const listener of sessionExpiredListeners) {
     try {
       listener(reason);
@@ -258,7 +262,12 @@ export async function apiClient<T>(endpoint: string, options: ApiRequestOptions 
         return apiClient<T>(endpoint, { ...options, _retriedAfterRefresh: true });
       }
       if (!signal?.aborted) {
-        emitSessionExpired('session_revoked');
+        const failureReason = consumeLastRefreshFailureReason();
+        if (failureReason === 'session_replaced') {
+          emitSessionExpired('session_replaced');
+        } else {
+          emitSessionExpired('session_revoked');
+        }
       }
     }
   } else if (
@@ -330,7 +339,12 @@ export async function apiDownload(
         return apiDownload(endpoint, { ...options, _retriedAfterRefresh: true });
       }
       if (!signal?.aborted) {
-        emitSessionExpired('session_revoked');
+        const failureReason = consumeLastRefreshFailureReason();
+        if (failureReason === 'session_replaced') {
+          emitSessionExpired('session_replaced');
+        } else {
+          emitSessionExpired('session_revoked');
+        }
       }
     }
   } else if (

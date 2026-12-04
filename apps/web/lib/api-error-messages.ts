@@ -326,6 +326,8 @@ const SPECIFIC_ERROR_CODE_MAP: Readonly<Record<string, string>> = {
   SESSION_NOT_FOUND: 'Không tìm thấy phiên đọc tài liệu đang hoạt động.',
   SESSION_EXPIRED: 'Phiên đọc tài liệu an toàn đã hết thời hạn hiệu lực.',
   SESSION_TERMINATED: 'Phiên truy cập tài liệu đã bị chấm dứt bởi chính sách an ninh.',
+  SESSION_REPLACED:
+    'Tài khoản vừa được đăng nhập trên trình duyệt hoặc thiết bị khác. Phiên hiện tại đã bị đăng xuất.',
   SESSION_USER_MISMATCH: 'Phiên truy cập không khớp với định danh người dùng hiện tại.',
   OFFICE_CONVERSION_FAILED: 'Không thể chuyển đổi tài liệu sang định dạng xem trước PDF.',
   OFFICE_CONVERSION_TIMEOUT: 'Quá thời gian chờ chuyển đổi tài liệu sang bản xem trước PDF.',

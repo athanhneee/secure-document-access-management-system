@@ -8,6 +8,7 @@ import {
   Controller,
   ForbiddenException,
   Get,
+  HttpException,
   Optional,
   Req,
   Res,
@@ -82,9 +83,15 @@ async function resolveSseSessionMetadata(
     if (sessionId && typeof db.authSession?.findUnique === 'function') {
       const authSession = await db.authSession.findUnique({
         where: { id: sessionId },
-        select: { expires_at: true, last_seen_at: true },
+        select: { status: true, expires_at: true, last_seen_at: true },
       });
       if (authSession) {
+        if (
+          (authSession.status !== undefined && authSession.status !== 'ACTIVE') ||
+          authSession.expires_at.getTime() <= now.getTime()
+        ) {
+          throw new UnauthorizedException('Session is no longer valid.');
+        }
         const absMs = authSession.expires_at.getTime();
         const idleMs = authSession.last_seen_at.getTime() + idleTtlSeconds * 1_000;
         expiresAtMs = Math.min(absMs, idleMs);
@@ -233,7 +240,10 @@ async function resolveSseSessionMetadata(
         allowedDeptIds = allEventsGlobal ? null : unionScopedDepts;
       }
     }
-  } catch {
+  } catch (err) {
+    if (err instanceof HttpException) {
+      throw err;
+    }
     // HIGH-10: Khi CSDL đã khởi tạo nhưng truy vấn phân quyền thất bại, đóng fail-closed bằng 503 để trình duyệt tự kết nối lại thay vì fallback về phạm vi toàn cục.
     throw new ServiceUnavailableException(
       'Unable to verify realtime stream authorization scope; please retry.',

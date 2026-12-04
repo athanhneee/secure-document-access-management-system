@@ -38,6 +38,7 @@ export function AuthGuard({
     isLoading,
     isAuthenticated,
     mfaPending,
+    lastExpireReason,
     hasRole,
     hasPermission,
     canAccessPortal,
@@ -63,10 +64,14 @@ export function AuthGuard({
         }
         return;
       }
+      if (lastExpireReason) {
+        router.replace(`/login?reason=${encodeURIComponent(lastExpireReason)}`);
+        return;
+      }
       const redirectUrl = fullPath ? `/login?redirect=${encodeURIComponent(fullPath)}` : '/login';
       router.replace(redirectUrl);
     }
-  }, [isLoading, isAuthenticated, mfaPending, router, pathname]);
+  }, [isLoading, isAuthenticated, mfaPending, lastExpireReason, router, pathname]);
 
   async function handleRecheckAccess() {
     setIsRechecking(true);

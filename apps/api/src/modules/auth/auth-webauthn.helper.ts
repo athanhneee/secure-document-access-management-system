@@ -6,7 +6,6 @@ import { BadRequestException, ConflictException, UnauthorizedException } from '@
 import type { AuthenticationResponseJSON, RegistrationResponseJSON } from '@simplewebauthn/server';
 import { AppErrorCode } from '@sda/contracts';
 import {
-  activateVerifiedMfaSession,
   activateVerifiedMfaSessionWithId,
   assertMfaEnrollmentAllowed,
   revokeOtherUnverifiedSessionsOnMfaEnrollment,
@@ -107,7 +106,10 @@ export async function executeVerifyWebAuthnEnrollment(
   );
   await deps.repository.enableMfa(methodId, principal.userId, recovery.hashes);
 
-  const { artifacts, rotatedSessionId } = await activateVerifiedMfaSessionWithId(deps, principal);
+  const { artifacts, rotatedSessionId, evictedIds } = await activateVerifiedMfaSessionWithId(
+    deps,
+    principal,
+  );
   await revokeOtherUnverifiedSessionsOnMfaEnrollment(deps, principal, rotatedSessionId);
   await deps.audit.record(
     {
@@ -120,6 +122,7 @@ export async function executeVerifyWebAuthnEnrollment(
         credentialId: verification.credential.credentialId,
         deviceName: verification.credential.deviceName ?? null,
         aaguid: verification.credential.aaguid ?? null,
+        ...(evictedIds.length > 0 ? { evictedSessionsCount: evictedIds.length } : {}),
       },
     },
     context,
@@ -266,7 +269,7 @@ export async function executeVerifyWebAuthnAuth(
   if (typeof deps.repository.advanceWebAuthnCounter !== 'function') {
     await deps.repository.updateMfaSecret(matchedMethod.id, result.updatedEncryptedSecret);
   }
-  const artifacts = await activateVerifiedMfaSession(deps, principal);
+  const { artifacts, evictedIds } = await activateVerifiedMfaSessionWithId(deps, principal);
   await deps.audit.record(
     {
       action: 'MFA_WEBAUTHN_VERIFY',
@@ -274,7 +277,11 @@ export async function executeVerifyWebAuthnAuth(
       actorUserId: principal.userId,
       actorUsername: principal.username,
       objectId: matchedMethod.id,
-      details: { credentialId: matchedCred.credentialId, counter: result.newCounter },
+      details: {
+        credentialId: matchedCred.credentialId,
+        counter: result.newCounter,
+        ...(evictedIds.length > 0 ? { evictedSessionsCount: evictedIds.length } : {}),
+      },
     },
     context,
   );

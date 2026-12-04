@@ -40,7 +40,7 @@ import {
   executeVerifyWebAuthnAuth,
   executeVerifyWebAuthnEnrollment,
 } from './auth-webauthn.helper.js';
-import { AuthRepository } from './auth.repository.js';
+import { AuthRepository, type TerminatedAccessSessionSummary } from './auth.repository.js';
 import { type AuthPrincipal, type AuthUserProfile, type RequestContext } from './auth.types.js';
 import { LoginRateLimitService } from './login-rate-limit.service.js';
 import { MfaService } from './mfa.service.js';
@@ -417,6 +417,7 @@ export class AuthService {
         userId: bigint,
         reason: string,
         options?: {
+          targetSessionIds?: readonly string[] | undefined;
           excludeSessionId?: string | undefined;
           excludeSessionIds?: readonly string[] | undefined;
         },
@@ -424,12 +425,37 @@ export class AuthService {
         this.realtime?.publish({
           type: 'USER_SESSION_REVOKED',
           targetUserIds: [userId.toString()],
+          ...(options?.targetSessionIds && options.targetSessionIds.length > 0
+            ? { targetSessionIds: options.targetSessionIds }
+            : {}),
           ...(options?.excludeSessionId ? { excludeSessionId: options.excludeSessionId } : {}),
           ...(options?.excludeSessionIds && options.excludeSessionIds.length > 0
             ? { excludeSessionIds: options.excludeSessionIds }
             : {}),
           payload: { userId: userId.toString(), reason },
         });
+      },
+      onAccessSessionsTerminated: (
+        userId: bigint,
+        sessions: readonly TerminatedAccessSessionSummary[],
+        reason: string,
+      ) => {
+        for (const session of sessions) {
+          this.realtime?.publish({
+            type: 'ACCESS_SESSION_UPDATED',
+            targetRoles: ['SECURITY_OFFICER'],
+            targetDepartmentId: session.departmentId,
+            payload: {
+              id: session.id,
+              sessionId: session.id,
+              userId: userId.toString(),
+              documentId: session.documentId,
+              status: 'TERMINATED',
+              action: 'TERMINATED',
+              reason,
+            },
+          });
+        }
       },
       onSecurityAlertCreated: (alertType: string, alertId?: string) => {
         this.realtime?.publish({

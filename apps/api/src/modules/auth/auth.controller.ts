@@ -15,6 +15,7 @@ import {
   Post,
   Req,
   Res,
+  UnauthorizedException,
 } from '@nestjs/common';
 import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import type { FastifyReply, FastifyRequest } from 'fastify';
@@ -82,9 +83,16 @@ export class AuthController {
     this.csrf.assertRequest(request);
     const refreshToken = request.cookies?.['sda_refresh'];
     if (!refreshToken) throw new BadRequestException('Refresh request is invalid.');
-    const result = await this.auth.refresh(refreshToken, extractAuthRequestContext(request));
-    setAuthSessionCookies(reply, result, this.secureCookies);
-    return { authenticated: true as const };
+    try {
+      const result = await this.auth.refresh(refreshToken, extractAuthRequestContext(request));
+      setAuthSessionCookies(reply, result, this.secureCookies);
+      return { authenticated: true as const };
+    } catch (error) {
+      if (error instanceof UnauthorizedException) {
+        clearAuthSessionCookies(reply, this.secureCookies);
+      }
+      throw error;
+    }
   }
 
   @AllowPreMfa()

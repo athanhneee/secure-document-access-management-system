@@ -4,9 +4,11 @@
  */
 import { randomBytes, randomUUID } from 'node:crypto';
 import { UnauthorizedException } from '@nestjs/common';
+import { AppErrorCode } from '@sda/contracts';
 import type { AuthAuditService } from './auth-audit.service.js';
+import type { SessionRevocationBroadcastOptions } from './auth-mfa.helper.js';
 import { GENERIC_LOGIN_ERROR } from './auth-password.helper.js';
-import type { AuthRepository } from './auth.repository.js';
+import type { AuthRepository, TerminatedAccessSessionSummary } from './auth.repository.js';
 import type { SessionArtifacts } from './auth.service.js';
 import { MFA_REQUIRED_ROLES, type RequestContext } from './auth.types.js';
 import type { LoginRateLimitService } from './login-rate-limit.service.js';
@@ -21,6 +23,16 @@ export interface AuthSessionLifecycleDeps {
   audit: AuthAuditService;
   accessTtl: number;
   refreshTtl: number;
+  onUserSessionsRevoked?:
+    | ((userId: bigint, reason: string, options?: SessionRevocationBroadcastOptions) => void)
+    | undefined;
+  onAccessSessionsTerminated?:
+    | ((
+        userId: bigint,
+        sessions: readonly TerminatedAccessSessionSummary[],
+        reason: string,
+      ) => void)
+    | undefined;
   onSecurityAlertCreated?: ((alertType: string, alertId?: string) => void) | undefined;
 }
 
@@ -73,7 +85,7 @@ export async function executeLogin(
     const issueRefresh = !mfaRequired;
     const refreshToken = issueRefresh ? deps.tokens.newOpaqueToken() : undefined;
     const lifetime = mfaRequired ? 300 : deps.refreshTtl;
-    const [, , accessToken] = await Promise.all([
+    const [, evictedIds, accessToken] = await Promise.all([
       deps.rateLimit.clearAccount(accountKey),
       deps.repository.completeLoginSession(
         {
@@ -87,9 +99,16 @@ export async function executeLogin(
             : undefined,
           sessionExpiresAt: new Date(Date.now() + lifetime * 1_000),
           mfaVerified: false,
+          preMfa: mfaRequired,
+          onAccessSessionsTerminated: (terminated) =>
+            deps.onAccessSessionsTerminated?.(
+              user.id,
+              terminated,
+              'MAX_CONCURRENT_SESSIONS_EXCEEDED',
+            ),
           context,
         },
-        (tx) =>
+        (tx, evictedSessionIds) =>
           deps.audit.record(
             {
               action: 'LOGIN',
@@ -97,7 +116,12 @@ export async function executeLogin(
               actorUserId: user.id,
               actorUsername: user.username,
               objectId: sessionId,
-              details: { mfaRequired },
+              details: {
+                mfaRequired,
+                ...(evictedSessionIds && evictedSessionIds.length > 0
+                  ? { evictedSessionsCount: evictedSessionIds.length }
+                  : {}),
+              },
             },
             context,
             tx,
@@ -105,6 +129,12 @@ export async function executeLogin(
       ),
       deps.tokens.issueAccessToken(user.id, sessionId, false, { preMfa: mfaRequired }),
     ]);
+    if (Array.isArray(evictedIds) && evictedIds.length > 0) {
+      deps.onUserSessionsRevoked?.(user.id, 'MAX_CONCURRENT_SESSIONS_EXCEEDED', {
+        targetSessionIds: evictedIds,
+        excludeSessionId: sessionId,
+      });
+    }
     artifacts = {
       sessionId,
       accessToken,
@@ -127,13 +157,20 @@ export async function executeLogin(
   } else {
     await deps.rateLimit.clearAccount(accountKey);
     await deps.repository.recordLoginSuccess(user.id);
-    artifacts = await startAuthSession(deps, user.id, context, !mfaRequired, mfaRequired);
+    const started = await startAuthSession(deps, user.id, context, !mfaRequired, mfaRequired);
+    artifacts = started.artifacts;
     if (!mfaRequired && user.profile) {
       artifacts.user = {
         ...user.profile,
         mfaEnabled: Boolean(user.mfaMethod),
         mfaVerified: false,
       };
+    }
+    if (started.evictedIds.length > 0) {
+      deps.onUserSessionsRevoked?.(user.id, 'MAX_CONCURRENT_SESSIONS_EXCEEDED', {
+        targetSessionIds: started.evictedIds,
+        excludeSessionId: artifacts.sessionId,
+      });
     }
     await deps.audit.record(
       {
@@ -142,7 +179,12 @@ export async function executeLogin(
         actorUserId: user.id,
         actorUsername: user.username,
         objectId: artifacts.sessionId,
-        details: { mfaRequired },
+        details: {
+          mfaRequired,
+          ...(started.evictedIds.length > 0
+            ? { evictedSessionsCount: started.evictedIds.length }
+            : {}),
+        },
       },
       context,
     );
@@ -182,7 +224,18 @@ export async function executeRefresh(
     deps.onSecurityAlertCreated?.('REFRESH_TOKEN_REUSE', result.alertId);
     throw new UnauthorizedException('Session is no longer valid.');
   }
-  if (result.kind !== 'rotated') throw new UnauthorizedException('Session is no longer valid.');
+  if (result.kind !== 'rotated') {
+    if (
+      result.kind === 'invalid' &&
+      result.revocationReason === 'MAX_CONCURRENT_SESSIONS_EXCEEDED'
+    ) {
+      throw new UnauthorizedException({
+        errorCode: AppErrorCode.SESSION_REPLACED,
+        message: 'Session is no longer valid.',
+      });
+    }
+    throw new UnauthorizedException('Session is no longer valid.');
+  }
   const accessToken = await deps.tokens.issueAccessToken(
     result.user.id,
     result.sessionId,
@@ -221,12 +274,12 @@ async function startAuthSession(
   context: RequestContext,
   issueRefresh: boolean,
   preMfa: boolean,
-): Promise<SessionArtifacts & { sessionId: string }> {
+): Promise<{ artifacts: SessionArtifacts & { sessionId: string }; evictedIds: string[] }> {
   const sessionId = randomUUID();
   const familyId = randomUUID();
   const refreshToken = issueRefresh ? deps.tokens.newOpaqueToken() : undefined;
   const lifetime = preMfa ? 300 : deps.refreshTtl;
-  await deps.repository.createSession({
+  const evicted = await deps.repository.createSession({
     userId,
     sessionId,
     familyId,
@@ -235,16 +288,22 @@ async function startAuthSession(
     refreshExpiresAt: refreshToken ? new Date(Date.now() + deps.refreshTtl * 1_000) : undefined,
     sessionExpiresAt: new Date(Date.now() + lifetime * 1_000),
     mfaVerified: false,
+    preMfa,
+    onAccessSessionsTerminated: (terminated) =>
+      deps.onAccessSessionsTerminated?.(userId, terminated, 'MAX_CONCURRENT_SESSIONS_EXCEEDED'),
     context,
   });
   return {
-    sessionId,
-    accessToken: await deps.tokens.issueAccessToken(userId, sessionId, false, { preMfa }),
-    refreshToken,
-    csrfToken: randomBytes(32).toString('base64url'),
-    accessMaxAge: preMfa ? 300 : deps.accessTtl,
-    refreshMaxAge: deps.refreshTtl,
-    mfaRequired: preMfa,
-    enrollmentRequired: false,
+    evictedIds: Array.isArray(evicted) ? evicted : [],
+    artifacts: {
+      sessionId,
+      accessToken: await deps.tokens.issueAccessToken(userId, sessionId, false, { preMfa }),
+      refreshToken,
+      csrfToken: randomBytes(32).toString('base64url'),
+      accessMaxAge: preMfa ? 300 : deps.accessTtl,
+      refreshMaxAge: deps.refreshTtl,
+      mfaRequired: preMfa,
+      enrollmentRequired: false,
+    },
   };
 }
